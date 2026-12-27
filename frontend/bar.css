@@ -1,0 +1,354 @@
+:root {
+  --bar-height: 48px;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  user-select: none;
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  font-family: 'Segoe UI Variable Text', 'Segoe UI', 'Malgun Gothic', system-ui, sans-serif;
+  font-size: 11px;
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  padding: 0;
+}
+
+.bar-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  height: var(--bar-height);
+  padding: 0 6px;
+  border-radius: 7px;
+  /* Minimal non-zero alpha keeps the bar visually transparent while preventing Windows hit-test click-through */
+  background: var(--bar-ground);
+  border: 1px solid var(--bar-edge);
+  cursor: pointer;
+  touch-action: none;
+  transition: background-color 140ms ease, border-color 140ms ease;
+  white-space: nowrap;
+}
+
+.bar-pill.is-hovered {
+  background: var(--bar-hover-bg);
+  border-color: var(--bar-hover-border);
+}
+
+.bar-pill.dragging {
+  cursor: grabbing;
+  background: var(--bar-drag-bg);
+  border-color: var(--bar-drag-border);
+}
+
+.bar-pill.taskbar-small {
+  border-radius: 6px;
+  padding: 0 5px;
+}
+
+.bar-items {
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  gap: 2px;
+}
+
+.svc-seg {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  gap: 7px;
+  padding: 0 8px;
+  border-radius: 5px;
+}
+
+.bar-pill.taskbar-small .svc-seg {
+  gap: 6px;
+  padding: 0 7px;
+}
+
+.svc-seg + .svc-seg::before {
+  content: '';
+  position: absolute;
+  left: -1px;
+  top: 8px;
+  bottom: 8px;
+  width: 1px;
+  background: var(--bar-divider);
+}
+
+.bar-pill.taskbar-small .svc-seg + .svc-seg::before {
+  top: 6px;
+  bottom: 6px;
+}
+
+.svc-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  flex-shrink: 0;
+  background: transparent;
+  border: none;
+}
+
+.svc-badge svg,
+.svc-badge .svc-logo-img {
+  display: block;
+  object-fit: contain;
+  pointer-events: none;
+}
+
+/* Agent name pill shown in Small taskbar mode or when explicitly selected */
+.svc-name {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  line-height: 1;
+  padding: 5px 7px;
+  border-radius: 6px;
+  flex-shrink: 0;
+  text-box: trim-both cap alphabetic;
+}
+
+.bar-pill.taskbar-small .svc-name {
+  font-size: 11px;
+  padding: 4px 6px;
+  border-radius: 5px;
+}
+
+.svc-name.claude {
+  color: var(--claude-text);
+  background: var(--claude-badge);
+  border: 1px solid var(--claude-badge-border);
+}
+
+.svc-name.codex {
+  color: var(--codex-text);
+  background: var(--codex-badge);
+  border: 1px solid var(--codex-badge-border);
+}
+
+.svc-name.antigravity {
+  color: var(--antigravity-text);
+  background: var(--antigravity-badge);
+  border: 1px solid var(--antigravity-badge-border);
+}
+
+.svc-metrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+  text-shadow: var(--text-shadow);
+}
+
+.bar-pill.taskbar-small .svc-metrics {
+  gap: 7px;
+}
+
+.metric-col {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 4px;
+  min-width: var(--metric-col-w, auto);
+}
+
+.bar-pill.taskbar-small .metric-col {
+  gap: 3px;
+}
+
+.metric-pair {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 2.5px;
+  white-space: nowrap;
+}
+
+.metric-tag {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.metric-val {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.bar-pill.taskbar-small .metric-val {
+  font-size: 11.5px;
+}
+
+.metric-val.danger {
+  color: var(--sev-danger);
+}
+
+.metric-val.last {
+  color: var(--last-text);
+}
+
+.metric-val.unknown {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.metric-reset {
+  font-size: 10px;
+  color: var(--text-secondary);
+}
+
+.bar-pill.taskbar-small .metric-reset {
+  font-size: 9.5px;
+}
+
+.offline-label {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-weight: 500;
+  text-shadow: var(--text-shadow);
+}
+
+/* Beside a value that the latest request could not renew, or that is only the last one */
+.svc-age {
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.metric-reset.last,
+.svc-age.last {
+  color: var(--last-text);
+}
+
+/* As wide from the start as it can get, so that the bar does not grow with the minutes */
+.age.last {
+  display: inline-grid;
+}
+
+.age.last::after {
+  content: '59분 전';
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+}
+
+/* In every column, or once at the end if there is no room for that */
+.bar-pill:not(.compact, .narrow) .svc-age.last,
+.bar-pill.narrow .metric-reset.last {
+  display: none;
+}
+
+.mini-track {
+  width: 100%;
+  height: 2.5px;
+  border-radius: 2px;
+  background: var(--track);
+  overflow: hidden;
+}
+
+.bar-pill.taskbar-small .mini-track {
+  height: 2px;
+}
+
+.mini-fill {
+  height: 100%;
+  border-radius: 2px;
+  transition: width 300ms ease;
+}
+
+.mini-fill.ok.claude { background: var(--claude-progress-ok); }
+.mini-fill.ok.codex { background: var(--codex-progress-ok); }
+.mini-fill.ok.antigravity { background: var(--antigravity-progress-ok); }
+.mini-fill.last { background: var(--last-fill); }
+.mini-fill.danger { background: var(--sev-danger); }
+.mini-fill.unknown { background: transparent; }
+
+.bar-pill.no-progress .metric-col {
+  gap: 0;
+}
+
+.bar-pill.no-progress .mini-track {
+  display: none;
+}
+
+.bar-pill.compact .metric-reset {
+  display: none;
+}
+
+.bar-pill.compact .svc-seg {
+  padding: 0 6px;
+  gap: 5px;
+}
+
+.bar-pill.compact.taskbar-small .svc-seg {
+  padding: 0 5px;
+  gap: 4px;
+}
+
+/* Instead of a logo that is not there or could not be seen */
+.svc-abbr {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+/* Only where a full name would make the bar too wide */
+.svc-name .short,
+.bar-pill.tight .svc-name .long {
+  display: none;
+}
+
+.bar-pill.tight .svc-name .short {
+  display: inline;
+}
+
+/* The taskbar behind may not fit the colors: a ground of its own, with the effects on top of it */
+[data-bar-surface='opaque'] .bar-pill.is-hovered {
+  background: linear-gradient(var(--bar-hover-bg), var(--bar-hover-bg)) var(--bar-ground);
+  border-color: var(--bar-edge);
+}
+
+[data-bar-surface='opaque'] .bar-pill.dragging {
+  background: linear-gradient(var(--bar-drag-bg), var(--bar-drag-bg)) var(--bar-ground);
+}
+
+[data-theme='highContrast'] .bar-pill,
+[data-theme='highContrast'] .mini-track,
+[data-theme='highContrast'] .mini-fill {
+  forced-color-adjust: none;
+}
+
+/* `bar.js` reads the ground at once to choose the symbols */
+[data-theme='highContrast'] .bar-pill {
+  transition: none;
+}
+
+[data-theme='highContrast'] .mini-track {
+  height: 4px;
+  outline: 1px solid var(--text-primary);
+}

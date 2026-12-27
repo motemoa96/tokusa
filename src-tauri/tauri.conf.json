@@ -1,0 +1,35 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "tokusa",
+  "version": "0.1.0",
+  "identifier": "io.github.motemoa96.tokusa",
+  "build": {
+    "frontendDist": "../frontend"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self';",
+      "capabilities": [
+        {
+          "identifier": "main-capability",
+          "description": "Allow core Tauri IPC and event listening for bar and popup windows",
+          "windows": ["bar", "popup"],
+          "permissions": [
+            "core:default",
+            "core:event:default"
+          ]
+        }
+      ]
+    }
+  },
+  "bundle": {
+    "active": false,
+    "publisher": "motemoa96",
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
+  }
+}

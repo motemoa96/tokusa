@@ -1,0 +1,14 @@
+{
+  "updatedAtMs": 1893456000000,
+  "services": {
+    "codex": {
+      "status": "ok",
+      "errorCode": null,
+      "sync": { "phase": "updated", "completedAtMs": 1893456000000, "retryAtMs": 1893456300000, "manualAtMs": 1893456065000 },
+      "observedAtMs": 1893456000000,
+      "fiveHour": null,
+      "weekly": { "usedPercent": 25.0, "resetAtMs": 1893542400000 },
+      "windowAvailability": { "fiveHour": "absent", "weekly": "present" }
+    }
+  }
+}

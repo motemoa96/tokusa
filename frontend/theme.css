@@ -1,0 +1,279 @@
+/* All colors of both pages. Dark is the original of 1.0.0, value by value and separately for each
+   page, except that nothing changes its color between 60 and 90 percent, and that a last value is
+   gray (`--last-…`), also from 90 percent on. `theme.rs` decides which look applies. */
+
+/* Taskbar mini bar */
+
+[data-page='bar'] {
+  color-scheme: dark;
+  --bar-ground: rgba(0, 0, 0, 0.01); /* Not quite transparent, or clicks would fall through. */
+  --bar-edge: transparent;
+  --bar-hover-bg: rgba(255, 255, 255, 0.08);
+  --bar-hover-border: rgba(255, 255, 255, 0.12);
+  --bar-drag-bg: rgba(255, 255, 255, 0.10);
+  --bar-drag-border: rgba(110, 168, 254, 0.65);
+  --bar-divider: rgba(255, 255, 255, 0.14);
+  --text-primary: #f3f6fc;
+  --text-secondary: #b4bfd4;
+  --text-muted: #8b96ad;
+  --text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+  --claude-text: #f09b7e;
+  --claude-badge: rgba(224, 130, 98, 0.16);
+  --claude-badge-border: rgba(224, 130, 98, 0.34);
+  --codex-text: #4ad9b3;
+  --codex-badge: rgba(34, 195, 154, 0.15);
+  --codex-badge-border: rgba(34, 195, 154, 0.34);
+  --antigravity-text: #8ab8ff;
+  --antigravity-badge: rgba(110, 168, 254, 0.15);
+  --antigravity-badge-border: rgba(110, 168, 254, 0.34);
+  --claude-progress-ok: #e08262;
+  --codex-progress-ok: #22c39a;
+  --antigravity-progress-ok: #6ea8fe;
+  --last-text: #b4bdcc;
+  --last-fill: #969fb1;
+  --sev-danger: #f87171;
+  --track: rgba(255, 255, 255, 0.12);
+}
+
+[data-page='bar'][data-bar-surface='opaque'] {
+  --bar-ground: #202020;
+  --bar-edge: #8b96ad;
+}
+
+/* Popup */
+
+[data-page='popup'] {
+  color-scheme: dark;
+  --shell-bg: rgba(18, 21, 29, 0.96);
+  --shell-border: rgba(255, 255, 255, 0.14);
+  --shell-shadow: rgba(0, 0, 0, 0.52);
+  --topbar-line: rgba(255, 255, 255, 0.08);
+  --brand-glow: rgba(110, 168, 254, 0.45);
+  --card-bg: rgba(29, 33, 46, 0.85);
+  --card-border: rgba(255, 255, 255, 0.09);
+  --text-primary: #f3f6fc;
+  --text-secondary: #b4bfd4;
+  --text-muted: #8490a8;
+  --accent: #6ea8fe;
+  --check-mixed: #c4c4c4;
+  --claude: #e08262;
+  --codex: #22c39a;
+  --antigravity: #6ea8fe;
+  --last-text: #b4bdcc;
+  --last-fill: #969fb1;
+  --last-badge: #34394a;
+  --sev-danger: #f87171;
+  --track: rgba(255, 255, 255, 0.09);
+  --claude-progress-ok: linear-gradient(90deg, #cf6f4e, #eb9476);
+  --codex-progress-ok: linear-gradient(90deg, #10a37f, #38d9a9);
+  --antigravity-progress-ok: linear-gradient(90deg, #4c8bf5, #8bb8ff);
+  --progress-danger: linear-gradient(90deg, #dc2626, #f87171);
+  --pill-bg: rgba(255, 255, 255, 0.06);
+  --pill-border: rgba(255, 255, 255, 0.13);
+  --pill-hover: rgba(255, 255, 255, 0.12);
+  --icon-hover: rgba(255, 255, 255, 0.09);
+  --pressed-bg: rgba(110, 168, 254, 0.18);
+  --pressed-border: rgba(110, 168, 254, 0.42);
+  --pressed-text: #a9cbff;
+  --button-bg: rgba(255, 255, 255, 0.07);
+  --button-border: rgba(255, 255, 255, 0.14);
+  --button-hover: rgba(255, 255, 255, 0.13);
+  --active-bg: rgba(110, 168, 254, 0.20);
+  --active-border: rgba(110, 168, 254, 0.48);
+  --active-text: #b7d4ff;
+  --active-mark: '';
+  --tip-bg: #1d212e;
+  --tip-border: rgba(255, 255, 255, 0.24);
+  --select-bg: rgba(15, 18, 26, 0.92);
+  --select-border: rgba(255, 255, 255, 0.16);
+  --tag-ok-bg: rgba(52, 211, 153, 0.14);
+  --tag-ok-text: #6ee7b7;
+  --tag-warn-bg: rgba(251, 191, 36, 0.16);
+  --tag-idle-bg: rgba(255, 255, 255, 0.08);
+  --tag-error-bg: rgba(248, 113, 113, 0.15);
+  --tag-error-text: #fca5a5;
+  --warn-text: #fde68a;
+  --notice-warn-bg: rgba(251, 191, 36, 0.10);
+  --notice-warn-border: rgba(251, 191, 36, 0.25);
+  --notice-error-text: #fecaca;
+  --notice-error-bg: rgba(248, 113, 113, 0.10);
+  --notice-error-border: rgba(248, 113, 113, 0.26);
+  --notice-info-bg: rgba(255, 255, 255, 0.04);
+  --notice-info-border: rgba(255, 255, 255, 0.09);
+  --danger-border: rgba(248, 113, 113, 0.30);
+  --danger-hover: rgba(248, 113, 113, 0.20);
+  --scrollbar-thumb: rgba(160, 174, 198, 0.35);
+}
+
+/* Light, both pages */
+
+[data-page][data-theme='light'] {
+  color-scheme: light;
+  --text-primary: #172033;
+  --text-secondary: #45546a;
+  --text-muted: #45546a;
+  --accent: #174da4;
+  --last-text: #555e6d;
+  --last-fill: #727c8e;
+  --sev-danger: #ae1536;
+  --track: #e2ebfa;
+  --claude-progress-ok: #ce5d32;
+  --codex-progress-ok: #0a7d61;
+  --antigravity-progress-ok: #176de0;
+  --progress-danger: #ae1536;
+}
+
+[data-page='bar'][data-theme='light'] {
+  --bar-hover-bg: #e2ebfa;
+  --bar-hover-border: #5a6980;
+  --bar-drag-bg: #e2ebfa;
+  --bar-drag-border: #174da4;
+  --bar-divider: #5a6980;
+  --text-shadow: none;
+  --claude-text: #172033;
+  --claude-badge: #e2ebfa;
+  --claude-badge-border: #5a6980;
+  --codex-text: #172033;
+  --codex-badge: #e2ebfa;
+  --codex-badge-border: #5a6980;
+  --antigravity-text: #172033;
+  --antigravity-badge: #e2ebfa;
+  --antigravity-badge-border: #5a6980;
+}
+
+[data-page='bar'][data-theme='light'][data-bar-surface='opaque'] {
+  --bar-ground: #ffffff;
+  --bar-edge: #5a6980;
+}
+
+[data-page='popup'][data-theme='light'] {
+  --check-mixed: #666666;
+  --shell-bg: #f4f6fb;
+  --shell-border: #5a6980;
+  --shell-shadow: rgba(23, 32, 51, 0.24);
+  --topbar-line: rgba(90, 105, 128, 0.35);
+  --brand-glow: transparent;
+  --card-bg: #ffffff;
+  --card-border: rgba(90, 105, 128, 0.35);
+  --pill-bg: #ffffff;
+  --pill-border: #5a6980;
+  --pill-hover: #e2ebfa;
+  --icon-hover: #e2ebfa;
+  --pressed-bg: #e2ebfa;
+  --pressed-border: #174da4;
+  --pressed-text: #174da4;
+  --button-bg: #ffffff;
+  --button-border: #5a6980;
+  --button-hover: #e2ebfa;
+  --active-bg: #e2ebfa;
+  --active-border: #174da4;
+  --active-text: #174da4;
+  --active-mark: '✓ ';
+  --tip-bg: #ffffff;
+  --tip-border: #5a6980;
+  --select-bg: #ffffff;
+  --select-border: #5a6980;
+  --last-badge: #e2ebfa;
+  --tag-ok-bg: #e2ebfa;
+  --tag-ok-text: #126342;
+  --tag-warn-bg: #e2ebfa;
+  --tag-idle-bg: #e2ebfa;
+  --tag-error-bg: #e2ebfa;
+  --tag-error-text: #ae1536;
+  --warn-text: #844400;
+  --notice-warn-bg: #ffffff;
+  --notice-warn-border: #844400;
+  --notice-error-text: #ae1536;
+  --notice-error-bg: #ffffff;
+  --notice-error-border: #ae1536;
+  --notice-info-bg: #ffffff;
+  --notice-info-border: #5a6980;
+  --danger-border: #ae1536;
+  --danger-hover: #e2ebfa;
+  --scrollbar-thumb: #5a6980;
+}
+
+/* High contrast, both pages: nothing but the colors that the user has chosen in Windows */
+
+[data-page][data-theme='highContrast'] {
+  color-scheme: light dark;
+  --text-primary: CanvasText;
+  --text-secondary: CanvasText;
+  --text-muted: CanvasText;
+  --accent: Highlight;
+  --last-text: CanvasText;
+  --last-fill: CanvasText;
+  --sev-danger: CanvasText;
+  --track: Canvas;
+  --claude-progress-ok: CanvasText;
+  --codex-progress-ok: CanvasText;
+  --antigravity-progress-ok: CanvasText;
+  --progress-danger: Highlight;
+}
+
+[data-page='bar'][data-theme='highContrast'] {
+  --bar-ground: Canvas;
+  --bar-edge: CanvasText;
+  --bar-hover-bg: Canvas;
+  --bar-hover-border: Highlight;
+  --bar-drag-bg: Canvas;
+  --bar-drag-border: Highlight;
+  --bar-divider: CanvasText;
+  --text-shadow: none;
+  --claude-text: CanvasText;
+  --claude-badge: Canvas;
+  --claude-badge-border: CanvasText;
+  --codex-text: CanvasText;
+  --codex-badge: Canvas;
+  --codex-badge-border: CanvasText;
+  --antigravity-text: CanvasText;
+  --antigravity-badge: Canvas;
+  --antigravity-badge-border: CanvasText;
+}
+
+[data-page='popup'][data-theme='highContrast'] {
+  --check-mixed: Highlight;
+  --shell-bg: Canvas;
+  --shell-border: CanvasText;
+  --shell-shadow: transparent;
+  --topbar-line: CanvasText;
+  --brand-glow: transparent;
+  --card-bg: Canvas;
+  --card-border: CanvasText;
+  --pill-bg: ButtonFace;
+  --pill-border: ButtonText;
+  --pill-hover: ButtonFace;
+  --icon-hover: ButtonFace;
+  --pressed-bg: Highlight;
+  --pressed-border: ButtonText;
+  --pressed-text: HighlightText;
+  --button-bg: ButtonFace;
+  --button-border: ButtonText;
+  --button-hover: ButtonFace;
+  --active-bg: Highlight;
+  --active-border: ButtonText;
+  --active-text: HighlightText;
+  --active-mark: '✓ ';
+  --tip-bg: Canvas;
+  --tip-border: CanvasText;
+  --select-bg: Field;
+  --select-border: FieldText;
+  --last-badge: Canvas;
+  --tag-ok-bg: Canvas;
+  --tag-ok-text: CanvasText;
+  --tag-warn-bg: Canvas;
+  --tag-idle-bg: Canvas;
+  --tag-error-bg: Canvas;
+  --tag-error-text: CanvasText;
+  --warn-text: CanvasText;
+  --notice-warn-bg: Canvas;
+  --notice-warn-border: CanvasText;
+  --notice-error-text: CanvasText;
+  --notice-error-bg: Canvas;
+  --notice-error-border: CanvasText;
+  --notice-info-bg: Canvas;
+  --notice-info-border: CanvasText;
+  --danger-border: CanvasText;
+  --danger-hover: ButtonFace;
+  --scrollbar-thumb: CanvasText;
+}

@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="ko" data-page="popup">
+<head>
+  <meta charset="UTF-8">
+  <title></title>
+  <link rel="stylesheet" href="theme.css">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div id="app" class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span id="brand-dot" class="brand-dot off" aria-hidden="true"></span>
+        <div>
+          <h1 class="brand-title">tokusa</h1>
+          <p id="updated-ago" class="brand-sub">데이터 불러오는 중...</p>
+        </div>
+      </div>
+
+      <div class="actions">
+        <button id="btn-mode" class="mode-pill" type="button" title="사용량 / 잔여량 표시 전환">사용량</button>
+        <div id="sync" class="sync">
+          <button id="btn-refresh" class="icon-btn sync-btn" type="button" aria-label="지금 동기화" aria-describedby="sync-tip">
+            <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6L17 7.8"/>
+              <path d="M17 3.5v4.3h-4.3"/>
+            </svg>
+          </button>
+          <div id="sync-tip" class="sync-tip hidden" role="tooltip"></div>
+        </div>
+        <button id="btn-pin" class="icon-btn" type="button" aria-label="창 고정" aria-pressed="false" title="창 고정 (바깥 클릭해도 유지)">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12.5 3.5l4 4-3 3 .5 3.5-3.5-3.5-4.5 4.5-.5.5.5-.5 4.5-4.5L7 7l3.5.5 2-4z"/>
+          </svg>
+        </button>
+        <button id="btn-settings" class="icon-btn" type="button" aria-label="설정" aria-pressed="false" title="설정">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="10" cy="10" r="2.6"/>
+            <path d="M8.62 4.26L8.84 1.78L11.16 1.78L11.38 4.26A5.9 5.9 0 0 1 13.08 4.97L15 3.37L16.63 5L15.03 6.92A5.9 5.9 0 0 1 15.74 8.62L18.22 8.84L18.22 11.16L15.74 11.38A5.9 5.9 0 0 1 15.03 13.08L16.63 15L15 16.63L13.08 15.03A5.9 5.9 0 0 1 11.38 15.74L11.16 18.22L8.84 18.22L8.62 15.74A5.9 5.9 0 0 1 6.92 15.03L5 16.63L3.37 15L4.97 13.08A5.9 5.9 0 0 1 4.26 11.38L1.78 11.16L1.78 8.84L4.26 8.62A5.9 5.9 0 0 1 4.97 6.92L3.37 5L5 3.37L6.92 4.97A5.9 5.9 0 0 1 8.62 4.26Z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="view" class="view">
+      <div id="settings-notice" class="notice-box settings-notice hidden" role="status"></div>
+
+      <main id="dashboard-view" class="content" aria-live="polite"></main>
+
+      <section id="settings-view" class="settings hidden" aria-label="설정">
+        <div class="settings-group">
+          <h2 class="settings-heading">서비스 연결</h2>
+          <div id="connection-rows" class="setting-stack"></div>
+        </div>
+
+        <div class="settings-group">
+          <h2 class="settings-heading">작업 표시줄 미니바</h2>
+          <label class="setting-row">
+            <span>작업 표시줄 미니바 표시</span>
+            <input id="opt-bar-visible" type="checkbox">
+          </label>
+          <label class="setting-row">
+            <span>미니바 위치 잠금 (드래그 방지)</span>
+            <input id="opt-bar-locked" type="checkbox">
+          </label>
+          <label class="setting-row">
+            <span>컴팩트 모드 (초기화 시간 숨김)</span>
+            <input id="opt-bar-compact" type="checkbox">
+          </label>
+          <label class="setting-row">
+            <span>하단 프로그레스 바 표시</span>
+            <input id="opt-bar-progress" type="checkbox">
+          </label>
+          <label class="setting-row">
+            <span>미니바 배경 투명</span>
+            <input id="opt-bar-transparent" type="checkbox">
+          </label>
+          <div class="setting-row">
+            <span>미니바 위치 정렬</span>
+            <div class="btn-group">
+              <button id="btn-align-left" class="small-btn" type="button">좌측 정렬</button>
+              <button id="btn-align-right" class="small-btn" type="button">우측 정렬</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <h2 class="settings-heading">표시 항목</h2>
+          <div class="setting-row">
+            <span>표시할 서비스</span>
+            <div id="service-chips" class="chip-checks"></div>
+          </div>
+          <div class="setting-row">
+            <span>표시할 한도</span>
+            <div class="chip-checks">
+              <label class="chip-check"><input id="opt-win-5h" type="checkbox"> 5시간 한도</label>
+              <label class="chip-check"><input id="opt-win-weekly" type="checkbox"> 주간 한도</label>
+            </div>
+          </div>
+          <div class="setting-row">
+            <label for="opt-display-mode">표시 기준</label>
+            <select id="opt-display-mode" class="select-input">
+              <option value="used">사용량 % (0% → 100%)</option>
+              <option value="remaining">잔여량 % (100% → 0%)</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <label for="opt-agent-style">에이전트 표기 방식</label>
+            <select id="opt-agent-style" class="select-input">
+              <option value="auto">자동 (기본: 아이콘 / 작은: 명칭)</option>
+              <option value="icon">아이콘 표기 (기본값 방식)</option>
+              <option value="name">명칭 표기 (작은 작업 표시줄 방식)</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <label for="opt-theme">테마</label>
+            <select id="opt-theme" class="select-input">
+              <option value="light">라이트</option>
+              <option value="dark">다크</option>
+              <option value="system">Windows 설정</option>
+            </select>
+          </div>
+          <h3 class="settings-subheading">트레이 막대 기준</h3>
+          <p class="setting-help">미니바와 팝업에 표시할 한도와 따로 정합니다.</p>
+          <div id="tray-rows" class="setting-stack"></div>
+        </div>
+
+        <div class="settings-group">
+          <h2 class="settings-heading">일반</h2>
+          <label class="setting-row">
+            <span>Windows 시작 시 자동 실행</span>
+            <input id="opt-auto-launch" type="checkbox">
+          </label>
+          <div id="run-check" class="setting-row hidden">
+            <span>등록된 위치가 이 프로그램과 다릅니다</span>
+            <button id="btn-run-check" class="small-btn" type="button">자동 실행 등록 확인</button>
+          </div>
+          <p id="run-notice" class="setting-note" role="status"></p>
+        </div>
+
+        <details class="settings-group about">
+          <summary class="settings-heading">정보</summary>
+          <p id="about-claude-sources" class="setting-help">Claude는 상태줄 또는 설치한 Claude Code로 한도를 받습니다. CLI 조회의 통신과 설정·백업 변경 가능성은 README.md를 확인하세요.</p>
+          <p id="about-claude" class="setting-help">Claude 상태줄 등록과 해제 방법은 README.md의 ‘Claude 상태줄 등록과 되돌리기’에 있습니다.</p>
+          <h3 class="settings-subheading">비제휴와 상표</h3>
+          <p class="setting-help">tokusa는 비공식 Windows 앱입니다. Anthropic, OpenAI, Google과 제휴 관계가 없으며 이들 회사의 후원이나 승인을 받지 않았습니다. Claude Spark는 Anthropic, Blossom은 OpenAI, Antigravity 기호는 Google의 표식입니다. Codex 항목에는 OpenAI의 회사 기호를 사용합니다. 각 이름과 상표는 해당 권리자에게 귀속되며 서비스 구분에만 사용합니다. 제3자 기호에는 tokusa의 MIT 라이선스가 적용되지 않습니다.</p>
+          <p class="setting-help">권리자가 요청하면 이후 버전에서 해당 기호를 빼고 글자로 표시합니다. 이미 배포된 사본까지 회수할 수는 없습니다.</p>
+          <h3 class="settings-subheading">외부 통신</h3>
+          <p class="setting-help">tokusa.exe는 직접 외부 네트워크 요청을 보내지 않도록 설계했습니다. 연결한 공식 CLI는 자체 설정으로 통신합니다. 앱을 표시하는 Microsoft Edge WebView2도 서비스 연결과 별개로 진단·보안 등을 위해 외부에 연결할 수 있습니다. 이 앱에는 Microsoft Defender SmartScreen이 포함되며 사용자 정보를 수집해 Microsoft에 전송합니다. 자세한 내용은 Microsoft 개인정보처리방침과 Microsoft Edge의 SmartScreen 안내를 참조하세요.</p>
+          <p class="setting-help selectable">https://aka.ms/privacy<br>https://learn.microsoft.com/en-us/legal/microsoft-edge/privacy#smartscreen</p>
+        </details>
+
+        <div class="settings-footer">
+          <button id="btn-back" class="small-btn" type="button">대시보드로 돌아가기</button>
+          <button id="btn-quit" class="small-btn danger-btn" type="button">프로그램 종료</button>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <script src="tauri-bridge.js"></script>
+  <script src="format-client.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,667 @@
+:root {
+  --scrollbar-track: transparent;
+  accent-color: var(--accent);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body {
+  width: 100%;
+  background: transparent;
+  font-family: 'Segoe UI Variable Text', 'Segoe UI', 'Malgun Gothic', system-ui, sans-serif;
+  font-size: 13px;
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+body {
+  padding: 6px;
+}
+
+.shell {
+  background: var(--shell-bg);
+  border: 1px solid var(--shell-border);
+  border-radius: 14px;
+  box-shadow: 0 14px 36px var(--shell-shadow);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 12px);
+}
+
+/* What is left below the title. The dashboard or the settings scroll in it. */
+.view {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* So little that the warnings have to scroll as well */
+.view.tight {
+  display: block;
+  overflow-y: auto;
+}
+
+.view.tight > .content,
+.view.tight > .settings {
+  max-height: none;
+}
+
+.topbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--topbar-line);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.brand-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, var(--claude), var(--codex), var(--antigravity));
+  box-shadow: 0 0 10px var(--brand-glow);
+}
+
+/* Nothing is connected */
+.brand-dot.off {
+  background: var(--text-muted);
+  box-shadow: none;
+}
+
+.brand-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  line-height: 1.2;
+}
+
+.brand-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 1px;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.mode-pill {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--pill-border);
+  background: var(--pill-bg);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.mode-pill:hover {
+  background: var(--pill-hover);
+}
+
+.icon-btn {
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.icon-btn:hover {
+  background: var(--icon-hover);
+  color: var(--text-primary);
+}
+
+.icon-btn[aria-pressed='true'] {
+  background: var(--pressed-bg);
+  border-color: var(--pressed-border);
+  color: var(--pressed-text);
+}
+
+.content {
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  max-height: 680px;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.service-card {
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  border-radius: 11px;
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.card-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.service-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 800;
+  flex-shrink: 0;
+  background: transparent;
+  border: none;
+}
+
+.service-icon .svc-logo-img {
+  display: block;
+  object-fit: contain;
+}
+
+.service-name {
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.status-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.status-tag.ok {
+  background: var(--tag-ok-bg);
+  color: var(--tag-ok-text);
+}
+
+.status-tag.hold {
+  background: var(--tag-warn-bg);
+  color: var(--warn-text);
+}
+
+.status-tag.last {
+  background: var(--last-badge);
+  color: var(--last-text);
+}
+
+.status-tag.disabled,
+.status-tag.idle,
+.status-tag.loading {
+  background: var(--tag-idle-bg);
+  color: var(--text-secondary);
+}
+
+.status-tag.error {
+  background: var(--tag-error-bg);
+  color: var(--tag-error-text);
+}
+
+.windows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.window-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.window-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.window-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.window-pct {
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+.window-pct.danger { color: var(--sev-danger); }
+.window-pct.last { color: var(--last-text); }
+.window-pct.unknown { color: var(--text-muted); }
+
+.progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--track);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.progress-fill.ok.claude { background: var(--claude-progress-ok); }
+.progress-fill.ok.codex { background: var(--codex-progress-ok); }
+.progress-fill.ok.antigravity { background: var(--antigravity-progress-ok); }
+.progress-fill.last { background: var(--last-fill); }
+.progress-fill.danger { background: var(--progress-danger); }
+.progress-fill.unknown { background: transparent; }
+
+.window-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.reset-countdown {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.empty-btn {
+  align-self: center;
+}
+
+.empty-text {
+  padding: 14px 0;
+  text-align: center;
+  color: var(--text-secondary);
+}
+
+.notice-box {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--warn-text);
+  background: var(--notice-warn-bg);
+  border: 1px solid var(--notice-warn-border);
+  border-radius: 7px;
+  padding: 6px 9px;
+}
+
+.notice-box.error {
+  color: var(--notice-error-text);
+  background: var(--notice-error-bg);
+  border-color: var(--notice-error-border);
+}
+
+.notice-box.info {
+  color: var(--text-secondary);
+  background: var(--notice-info-bg);
+  border-color: var(--notice-info-border);
+}
+
+.settings-notice {
+  flex: none;
+  margin: 10px 14px 0;
+  white-space: pre-line;
+}
+
+/* Settings View */
+.settings {
+  max-height: 620px;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.hidden {
+  display: none !important;
+}
+
+.settings-group {
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.settings-heading {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--text-primary);
+  word-break: keep-all;
+}
+
+.setting-row input[type='checkbox'] {
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
+}
+
+/* Neither on nor off: in the color of the others it would look like on */
+.setting-row input[type='checkbox']:indeterminate {
+  accent-color: var(--check-mixed);
+}
+
+.chip-checks {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chip-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.select-input {
+  background: var(--select-bg);
+  color: var(--text-primary);
+  border: 1px solid var(--select-border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+
+.settings-subheading {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.setting-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.setting-help,
+.setting-note,
+.conn-panel,
+.card-lines {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.setting-note {
+  color: var(--warn-text);
+  white-space: pre-line;
+}
+
+.setting-help:empty,
+.setting-note:empty {
+  display: none;
+}
+
+.about > * + * {
+  margin-top: 6px;
+}
+
+.about > .settings-subheading {
+  margin-top: 12px;
+}
+
+.about > .setting-help {
+  word-break: keep-all;
+}
+
+.selectable {
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+
+.card-lines {
+  list-style: none;
+}
+
+.card-lines .last {
+  color: var(--last-text);
+}
+
+.conn {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.conn + .conn {
+  border-top: 1px solid var(--card-border);
+  padding-top: 9px;
+}
+
+.conn-title {
+  display: flex;
+  flex-direction: column;
+  font-weight: 700;
+}
+
+.conn-state {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+.conn-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+#conn-guide-title {
+  font-weight: 700;
+}
+
+summary {
+  cursor: pointer;
+}
+
+.btn-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.small-btn {
+  flex-shrink: 0;
+  padding: 5px 10px;
+  white-space: nowrap;
+  border-radius: 7px;
+  border: 1px solid var(--button-border);
+  background: var(--button-bg);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.small-btn:hover {
+  background: var(--button-hover);
+}
+
+.small-btn.active {
+  background: var(--active-bg);
+  border-color: var(--active-border);
+  color: var(--active-text);
+}
+
+.small-btn.active::before {
+  content: var(--active-mark);
+}
+
+.danger-btn {
+  color: var(--tag-error-text);
+  border-color: var(--danger-border);
+  background: var(--notice-error-bg);
+}
+
+.danger-btn:hover {
+  background: var(--danger-hover);
+}
+
+.settings-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 2px;
+}
+
+.sync-btn.spinning svg {
+  animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+/* Not `disabled`: the mouse and the keyboard still get to it, and are told why nothing happens */
+.sync-btn[aria-disabled='true'] {
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: default;
+}
+
+.sync-btn[aria-disabled='true']:not(.spinning) svg {
+  opacity: 0.4;
+}
+
+.sync {
+  position: relative;
+  display: flex;
+}
+
+.sync-tip {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: -20px;
+  z-index: 1;
+  width: max-content;
+  max-width: 300px;
+  padding: 6px 9px;
+  border: 1px solid var(--tip-border);
+  border-radius: 7px;
+  background: var(--tip-bg);
+  color: var(--text-primary);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-line;
+  word-break: keep-all;
+}
+
+/* The way from the button to it */
+.sync-tip::before {
+  content: '';
+  position: absolute;
+  inset: -8px 0 100%;
+}
+
+/* Instead of a logo that is not there or could not be seen */
+.svc-abbr {
+  color: var(--text-primary);
+}
+
+[data-theme='light'] :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* The ring of the browser is black. The gap keeps this one apart from a box of the same color, and
+   the margin keeps it whole if the settings scroll just far enough for the box */
+[data-theme='dark'] input[type='checkbox']:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  scroll-margin: 4px;
+}
+
+[data-theme='highContrast'] :is(.brand-dot, .progress-track, .progress-fill) {
+  forced-color-adjust: none;
+}
+
+[data-theme='highContrast'] :is(.sync-btn[aria-disabled='true']:not(.spinning), .select-input:disabled) {
+  color: GrayText;
+}
+
+[data-theme='highContrast'] .sync-btn[aria-disabled='true'] svg {
+  opacity: 1;
+}
+
+[data-theme='highContrast'] .brand-dot {
+  background: var(--accent);
+  box-shadow: none;
+}
+
+[data-theme='highContrast'] .brand-dot.off {
+  background: var(--shell-bg);
+  outline: 1px solid var(--text-primary);
+}
+
+[data-theme='highContrast'] .progress-track {
+  outline: 1px solid var(--text-primary);
+}
