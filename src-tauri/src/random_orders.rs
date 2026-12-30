@@ -15,15 +15,15 @@ use std::fmt::Write as _;
 use std::fs;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use serde_json::{json, Value};
 use tokusa_lib::claude_limits::{now_ms, Limit, LimitsFile, MinimalLimits};
 
 use self::app::{ask, poll};
 use crate::cli_paths::CliKind;
-use crate::models::{Observation, ServiceId, UsageWindow, WindowKind, TWO_CLIS};
+use crate::models::{Observation, ServiceId, SyncPhase, UsageWindow, WindowKind, TWO_CLIS};
 use crate::providers::process_tests::Pc;
 use crate::providers::{read_claude, Provider, Trigger, UsageAggregator};
 use crate::settings::tests::BEFORE_WRITE;
@@ -1379,8 +1379,13 @@ fn random_orders_keep_every_rule() {
 /// of these gaps has a name here (`Gap`), at which something else can be done. `TOKUSA_GAP_ONE_OF=1`
 /// tries all of them with everything else, which takes most of an hour; the usual run takes one of
 /// every 61. `TOKUSA_GAP_TABLE` names a file for the results.
+///
+/// A `Bundle` is about things that come close together: some chains of events, of which only the order
+/// within each chain is given. It tries every order of them that there can be, which takes hours for
+/// all bundles; the usual run takes one of every 1499.
 mod schedule {
     use super::*;
+    use std::cell::Cell;
     use std::sync::mpsc::{channel, Receiver, Sender};
     use std::time::Duration;
 
@@ -1399,6 +1404,11 @@ mod schedule {
     const STEPS: [i64; 5] = [5, 10, 20, 40, 60];
     const INTERVALS: [i64; 4] = [90, 180, 300, 600];
     const SETTINGS: &str = r#"{"schemaVersion":1,"claudeSource":"cli"}"#;
+    /// What the app saves.
+    const SAVED: [&str; 2] = [
+        r"roaming\tokusa\settings.json",
+        r"local\tokusa\cli-paths.json",
+    ];
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Reply {
@@ -1412,6 +1422,9 @@ mod schedule {
         Child,
         /// Something unexpected was there as soon as the program was made, so that it never runs.
         Early,
+        /// The answer was fine. Only when everything had ended, it turned out that something unexpected
+        /// had been there.
+        Unseen,
         /// Not signed in.
         Login,
         /// Something turned up while it ran.
@@ -1460,12 +1473,52 @@ mod schedule {
         /// The same in milliseconds, and nothing is looked at meanwhile.
         Pass(i64),
         Restart,
+        /// Only as the first one: the app starts, and all of them have been connected before.
+        Connected,
         /// Something else is saved.
         Other,
         /// The other source of Claude, or back.
         Source(ClaudeSource),
         /// A request, and something else in a gap of what it leads to for this CLI.
         During(Request, CliKind, Gap, Meanwhile),
+        /// The time passes, and then the app looks at the schedule as it does every second.
+        Look(i64),
+        /// What it does every five seconds.
+        Check,
+        /// Whether something is in the work folder, and nobody looks.
+        Litter(bool),
+        /// An unexpected program is seen beside the one that runs.
+        Alarm(CliKind),
+        /// The same change, but it is saved so slowly that the request is over before that. Another
+        /// place takes it back at once, and everything else counts only when it is saved.
+        Slowly(&'static Do),
+        /// The same in several gaps, the first one first.
+        Through(Request, CliKind, &'static [(Gap, Do)]),
+    }
+
+    /// What is done in which gaps, the first one first.
+    type Gaps = Vec<(Gap, Vec<Do>)>;
+
+    impl Do {
+        /// If this is about gaps.
+        fn gaps(self) -> Option<(Request, CliKind, Gaps)> {
+            match self {
+                Self::During(request, kind, gap, other) => {
+                    Some((request, kind, vec![(gap, other.steps(kind))]))
+                }
+                Self::Through(request, kind, all) => {
+                    let mut gaps = Gaps::new();
+                    for &(gap, step) in all {
+                        match gaps.last_mut().filter(|(last, _)| *last == gap) {
+                            Some((_, steps)) => steps.push(step),
+                            None => gaps.push((gap, vec![step])),
+                        }
+                    }
+                    Some((request, kind, gaps))
+                }
+                _ => None,
+            }
+        }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1670,6 +1723,8 @@ mod schedule {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Failure {
         Temporary,
+        /// The first one, of the schedule and without an answer in time.
+        Quick,
         Limited(Option<i64>),
     }
 
@@ -1700,18 +1755,44 @@ mod schedule {
         in_line: bool,
         /// Which connection this is, or was.
         connection: u64,
+        /// By when all of it should have ended, and whether the app has seen that it has not.
+        ends_by: i64,
+        late: bool,
+        /// It has been told of an unexpected program, which counts only once.
+        odd: bool,
     }
+
+    /// What the card says while something of a request is there: whether that takes too long, and
+    /// whether there is an unexpected program. None if it is off.
+    type Card = Option<(bool, bool)>;
 
     impl Truth {
         /// What it was decided for is no longer so. If nothing runs yet, nothing will.
-        fn take_back(&mut self) {
+        fn take_back(&mut self, now: i64) {
             if matches!(self.stage, Stage::Decided(_)) {
                 (self.stage, self.going) = (Stage::Idle, !self.in_line);
+                self.ends(now);
             }
         }
+        /// Its end begins, if that has not been said before. What was never handed over has none.
+        fn ends(&mut self, now: i64) {
+            if self.ends_by != i64::MAX {
+                self.ends_by = self.ends_by.min(now + 3 * SECOND);
+            }
+        }
+        /// There is an unexpected program, which counts at once.
+        fn warned(&mut self) {
+            (self.auto, self.first, self.is_unexpected) = (false, false, true);
+            self.error = None;
+        }
+        fn card(&self) -> Card {
+            let is_unexpected = self.is_unexpected && self.error.is_none();
+            self.on.then_some((self.late && self.going, is_unexpected))
+        }
         /// The user has ended it, or chosen another source.
-        fn end(&mut self) {
-            self.take_back();
+        fn end(&mut self, now: i64) {
+            self.take_back(now);
+            self.ends(now);
             self.connection += u64::from(self.on);
             (self.on, self.auto, self.first, self.from) = (false, false, false, None);
             (self.error, self.refused, self.is_unexpected) = (None, None, false);
@@ -1728,6 +1809,7 @@ mod schedule {
                 (Failure::Temporary, step, at) => {
                     Some(at + (STEPS[step] * MINUTE).max(self.interval))
                 }
+                (Failure::Quick, _, at) => Some(at + 90 * SECOND),
                 _ => self.limit_ends(),
             }
         }
@@ -1741,12 +1823,12 @@ mod schedule {
             if !self.on || !self.auto || self.needs_user || self.error.is_some() {
                 return None;
             }
-            let next = if self.first {
-                0
-            } else {
-                self.from? + self.interval
+            let next = match self.failure {
+                Some((Failure::Temporary | Failure::Quick, ..)) => self.failure_ends()?,
+                _ if self.first => 0,
+                _ => self.from? + self.interval,
             };
-            Some(next.max(self.free()).max(self.failure_ends().unwrap_or(0)))
+            Some(next.max(self.free()))
         }
         fn has_come(&self, now: i64) -> bool {
             self.due().is_some_and(|due| due <= now)
@@ -1763,17 +1845,23 @@ mod schedule {
         }
         /// `begun` is when the program was given the time.
         fn asked(&mut self, begun: i64, at: i64, reply: Reply, reason: Reason) {
-            (self.from, self.ended, self.first) = (Some(at), Some(at), false);
-            self.is_unexpected = matches!(reply, Reply::Child | Reply::Early);
+            (self.from, self.ended) = (Some(at), Some(at));
+            self.is_unexpected = matches!(reply, Reply::Child | Reply::Early | Reply::Unseen);
+            // Turned on after that was known.
+            self.first &= self.is_unexpected;
             let next = |step: usize| (step + 1).min(STEPS.len() - 1);
             self.failure = match reply {
                 Reply::Fails | Reply::Late => {
-                    let step = match (self.failure, reason) {
-                        (Some((Failure::Temporary, step, _)), Reason::Schedule) => next(step),
-                        (Some((Failure::Temporary, step, _)), _) => step,
-                        _ => 0,
+                    let (failure, step) = match (self.failure, reason) {
+                        (Some((Failure::Temporary, step, _)), Reason::Schedule) => {
+                            (Failure::Temporary, next(step))
+                        }
+                        (Some((Failure::Temporary, step, _)), _) => (Failure::Temporary, step),
+                        (Some((Failure::Quick, ..)), _) => (Failure::Temporary, 0),
+                        (_, Reason::Schedule) if reply == Reply::Late => (Failure::Quick, 0),
+                        _ => (Failure::Temporary, 0),
                     };
-                    Some((Failure::Temporary, step, at))
+                    Some((failure, step, at))
                 }
                 Reply::Limit | Reply::LimitFor(_) => {
                     let step = match self.failure {
@@ -1794,7 +1882,6 @@ mod schedule {
                 Reply::Blocked => {
                     (self.needs_user, self.error) = (true, Some("environmentUnsupported"));
                 }
-                Reply::Child | Reply::Early => self.auto = false,
                 _ => {}
             }
         }
@@ -1802,16 +1889,37 @@ mod schedule {
 
     type Log = Arc<Mutex<Vec<Ran>>>;
 
-    /// Holds a request up in one gap, once, until something else is done.
+    /// One gap in which a request is held up.
+    struct Meet {
+        gap: Gap,
+        /// Tells that it is there, and waits for the other.
+        here: Sender<()>,
+        /// Whoever is told there of an unexpected program answers when all of that is done.
+        go_on: Receiver<Sender<()>>,
+        /// Closed as soon as the other is done.
+        done: Arc<Semaphore>,
+    }
+
+    /// Holds a request up in some gaps, once in each, until something else is done.
     #[derive(Default)]
     struct Stop {
-        at: Mutex<Option<(CliKind, Gap)>>,
-        /// Tells that it is there, and waits for the other.
-        meet: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+        kind: Mutex<Option<CliKind>>,
+        /// Those that are still to come, in this order, and the last one that was reached.
+        meets: Mutex<Vec<Meet>>,
+        reached: Mutex<Option<Arc<Semaphore>>>,
+        /// Tells the run that is held up of an unexpected program.
+        alarm: Mutex<Option<Sender<Sender<()>>>>,
         /// Which CLIs are asked right now by the request that is meant.
         asked: Mutex<[bool; 3]>,
         /// How often the screens were told that something has begun or ended.
         told: AtomicUsize,
+        /// That there is an unexpected program is saved as soon as it is told, and how often it was.
+        is_warning: AtomicBool,
+        warned: AtomicUsize,
+        /// What the card has said in the gaps of this step.
+        cards: Mutex<Vec<Card>>,
+        /// How many of the gaps of all steps were never reached.
+        missed: AtomicUsize,
         /// How many programs of each CLI are there, whether they run or not.
         made: Mutex<[usize; 3]>,
         /// The first thing that is wrong whatever the rules say about time.
@@ -1830,14 +1938,31 @@ mod schedule {
 
     impl Stop {
         fn at(&self, kind: CliKind, gap: Gap) {
-            let is_here = self.at.lock().unwrap().take_if(|at| *at == (kind, gap));
-            if is_here.is_none() {
+            self.at_or(kind, gap, &|| unreachable!("nothing runs"));
+        }
+
+        fn at_or(&self, kind: CliKind, gap: Gap, warn: &dyn Fn()) {
+            if *self.kind.lock().unwrap() != Some(kind) {
                 return;
             }
-            let (here, go_on) = self.meet.lock().unwrap().take().unwrap();
-            here.send(()).unwrap();
+            let meet = {
+                let mut meets = self.meets.lock().unwrap();
+                let Some(i) = meets.iter().position(|meet| meet.gap == gap) else {
+                    return;
+                };
+                // It has passed those before without coming there.
+                self.missed.fetch_add(i, Ordering::SeqCst);
+                let meet = meets.remove(i);
+                meets.drain(..i);
+                meet
+            };
+            *self.reached.lock().unwrap() = Some(meet.done);
+            meet.here.send(()).unwrap();
             // Whoever is gone waits for nothing.
-            let _ = go_on.recv_timeout(Duration::from_secs(60));
+            while let Ok(done) = meet.go_on.recv_timeout(Duration::from_secs(60)) {
+                warn();
+                done.send(()).unwrap();
+            }
         }
     }
 
@@ -1895,15 +2020,30 @@ mod schedule {
     }
 
     impl App {
-        fn new(pc: Arc<Pc>, tick_first: bool) -> Self {
+        fn new(pc: Arc<Pc>, tick_first: bool, is_connected: bool) -> Self {
+            if is_connected {
+                Self::connect_all(&pc);
+            }
             for folder in [r"roaming\tokusa", r"local\tokusa"] {
                 let _ = fs::remove_dir_all(pc.root().join(folder));
             }
             let file = pc.root().join(r"roaming\tokusa\settings.json");
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(&file, SETTINGS).unwrap();
+            if is_connected {
+                fs::create_dir_all(pc.root().join(r"local\tokusa")).unwrap();
+                for file in SAVED {
+                    fs::copy(pc.root().join("connected").join(file), pc.root().join(file)).unwrap();
+                }
+            }
             for kind in CliKind::ALL {
-                replace(&pc, kind, File::Good);
+                // Windows looks into every new file for long.
+                let of =
+                    |path: &Path| fs::metadata(path).and_then(|of| Ok((of.len(), of.modified()?)));
+                let exe = found_program(&pc, kind);
+                if of(&exe).ok() != of(&exe.with_extension("good")).ok() {
+                    replace(&pc, kind, File::Good);
+                }
             }
             let now = Arc::new(AtomicI64::new(0));
             let replies = Arc::new(Mutex::new([Reply::Fine; 3]));
@@ -1924,6 +2064,24 @@ mod schedule {
             }
         }
 
+        /// Keeps what is saved then outside the folders of the app.
+        fn connect_all(pc: &Arc<Pc>) {
+            let kept = |file: &str| pc.root().join("connected").join(file);
+            if SAVED.iter().all(|file| kept(file).exists()) {
+                return;
+            }
+            let app = Self::new(pc.clone(), false, false);
+            let runtime = tokio::runtime::Builder::new_current_thread();
+            let runtime = { runtime }.enable_all().build().unwrap();
+            for kind in CliKind::ALL {
+                runtime.block_on(app.step(Do::On(kind)));
+            }
+            for file in SAVED {
+                fs::create_dir_all(kept(file).parent().unwrap()).unwrap();
+                fs::copy(pc.root().join(file), kept(file)).unwrap();
+            }
+        }
+
         #[allow(clippy::too_many_arguments)]
         fn start(
             pc: &Arc<Pc>,
@@ -1937,7 +2095,14 @@ mod schedule {
         ) -> Arc<Core> {
             let file = pc.root().join(r"roaming\tokusa\settings.json");
             let places = pc.places();
+            // Known only when all of it is there.
+            let core: Arc<OnceLock<Weak<Core>>> = Arc::default();
             let cli = |kind: CliKind| {
+                let core = core.clone();
+                let connection = move |id| {
+                    let core = core.get().unwrap().upgrade();
+                    core.map_or(u64::MAX, |core| core.aggregator.connection(id))
+                };
                 let (places, log) = (places.clone(), log.clone());
                 let (now, replies) = (now.clone(), replies.clone());
                 let (refuses, stop) = (refuses.clone(), stop.clone());
@@ -1954,6 +2119,23 @@ mod schedule {
                 };
                 Provider::Staged(Arc::new(move |run, is_wanted| {
                     let now_ms = NOW + now.load(Ordering::SeqCst);
+                    // Tells it at once, and comes back when that is saved.
+                    let is_odd = Cell::new(false);
+                    let warn = || {
+                        let (_, generation) = run.basis.unwrap();
+                        let counts = connection(ServiceId::from(kind)) == generation;
+                        let counts = !is_odd.replace(true) && counts;
+                        let before = stop.warned.load(Ordering::SeqCst);
+                        stop.is_warning.store(true, Ordering::SeqCst);
+                        run.warn();
+                        // To save it can take long on a busy PC.
+                        let until = std::time::Instant::now() + Duration::from_secs(60);
+                        while counts && stop.warned.load(Ordering::SeqCst) == before {
+                            assert!(std::time::Instant::now() < until, "nobody was told");
+                            std::thread::yield_now();
+                        }
+                        stop.is_warning.store(false, Ordering::SeqCst);
+                    };
                     let wanted = || is_wanted().then_some(()).ok_or(FetchError::Disabled);
                     let run_program = || {
                         stop.at(kind, Gap::Made);
@@ -1976,7 +2158,7 @@ mod schedule {
                             return Err(FetchError::Disabled);
                         }
                         log.lock().unwrap().push(this);
-                        stop.at(kind, Gap::Running);
+                        stop.at_or(kind, Gap::Running, &warn);
                         let window = UsageWindow {
                             used_percent: 10.0,
                             reset_at_ms: Some(now_ms + 300 * MINUTE),
@@ -1985,7 +2167,7 @@ mod schedule {
                         // It could have been changed meanwhile.
                         match replies.lock().unwrap()[kind as usize] {
                             Reply::Stuck | Reply::Early => unreachable!("it runs"),
-                            Reply::Fine => Observation::new(
+                            Reply::Fine | Reply::Unseen => Observation::new(
                                 &[(WindowKind::Weekly, window)],
                                 Some(now_ms),
                                 now_ms,
@@ -2011,11 +2193,22 @@ mod schedule {
                     }
                     let program = Program::make(&stop, kind);
                     let answer = run_program();
-                    stop.at(kind, Gap::Reaping);
+                    // Judged however far it has come and whether it is still wanted.
+                    let reply = replies.lock().unwrap()[kind as usize];
+                    let answer = match reply {
+                        Reply::Early => Err(FetchError::UnexpectedChild),
+                        _ => answer,
+                    };
+                    if answer == Err(FetchError::UnexpectedChild) {
+                        warn();
+                    }
+                    run.ending().begins();
+                    stop.at_or(kind, Gap::Reaping, &warn);
                     drop(program);
-                    // Judged at the end, however far it has come and whether it is still wanted.
-                    let is_early = replies.lock().unwrap()[kind as usize] == Reply::Early;
-                    let answer = match is_early {
+                    if reply == Reply::Unseen && run.gate().has_begun() {
+                        warn();
+                    }
+                    let answer = match is_odd.get() {
                         true => Err(FetchError::UnexpectedChild),
                         false => answer,
                     };
@@ -2034,9 +2227,16 @@ mod schedule {
                 move || NOW + clock.load(Ordering::SeqCst),
                 move || counter.load(Ordering::SeqCst),
             );
-            let stop = stop.clone();
+            let (stop, told) = (stop.clone(), core.clone());
             aggregator.on_change(move || {
                 stop.told.fetch_add(1, Ordering::SeqCst);
+                if stop.is_warning.load(Ordering::SeqCst) {
+                    if let Some(core) = told.get().unwrap().upgrade() {
+                        core.settle();
+                    }
+                    stop.warned.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
                 let asked = *stop.asked.lock().unwrap();
                 for kind in CliKind::ALL
                     .into_iter()
@@ -2046,7 +2246,9 @@ mod schedule {
                 }
             });
             let store = SettingsStore::load(Some(file), absent());
-            Arc::new(Core::new(store, aggregator, places, limits()))
+            let made = Arc::new(Core::new(store, aggregator, places, limits()));
+            core.set(Arc::downgrade(&made)).unwrap();
+            made
         }
 
         async fn ask(&self, trigger: Trigger, targets: ServiceSet) {
@@ -2071,31 +2273,40 @@ mod schedule {
             *self.stop.asked.lock().unwrap() = asked;
             self.core.aggregator.run(permits).await;
             *self.stop.asked.lock().unwrap() = [false; 3];
-            // The other one is done before this goes on, also if nobody has waited for the program.
+            // The other one is done before this goes on, also if nobody has waited for the program. That
+            // may have come to its gap only after this has looked.
             pause().await;
             all_gone().await;
+            pause().await;
             all(Gap::Noted);
             self.core.settle();
             all(Gap::Settled);
         }
 
-        /// Makes a request, and does something else while it is held up in that gap.
-        fn during(&self, request: Request, kind: CliKind, gap: Gap, other: Meanwhile) {
-            let ((here, there), (go_on, wait)) = (channel(), channel());
-            let done = Arc::new(Semaphore::new(0));
-            let is_done = done.clone();
-            *self.stop.at.lock().unwrap() = Some((kind, gap));
-            *self.stop.meet.lock().unwrap() = Some((here, wait));
+        /// Makes a request, and does something else while it is held up in each of these gaps.
+        fn during(&self, request: Request, kind: CliKind, gaps: Gaps) {
+            let mut others = Vec::new();
+            for (gap, steps) in gaps {
+                let ((here, there), (tells, go_on)) = (channel(), channel());
+                let done = Arc::new(Semaphore::new(0));
+                others.push((gap, steps, there, tells, Done(done.clone())));
+                self.stop.meets.lock().unwrap().push(Meet {
+                    gap,
+                    here,
+                    go_on,
+                    done,
+                });
+            }
+            *self.stop.kind.lock().unwrap() = Some(kind);
             let runtime = || {
                 let runtime = tokio::runtime::Builder::new_current_thread();
                 { runtime }.enable_all().build().unwrap()
             };
             std::thread::scope(|scope| {
                 let asks = scope.spawn(move || {
-                    // Once the gap is reached, nothing else goes on here until the other is done.
+                    // Once a gap is reached, nothing else goes on here until the other is done.
                     let stop = self.stop.clone();
-                    let is_there = move || stop.at.lock().unwrap().is_none();
-                    PAUSE.set(Some(Box::new(move || is_there().then(|| is_done.clone()))));
+                    PAUSE.set(Some(Box::new(move || stop.reached.lock().unwrap().clone())));
                     let request = async {
                         match request {
                             Request::Connect => self.step(Do::On(kind)).await,
@@ -2106,40 +2317,65 @@ mod schedule {
                     runtime().block_on(request);
                     PAUSE.set(None);
                     // It may never have come that far.
-                    self.stop.at.lock().unwrap().take();
-                    self.stop.meet.lock().unwrap().take();
+                    let left = std::mem::take(&mut *self.stop.meets.lock().unwrap());
+                    self.stop.missed.fetch_add(left.len(), Ordering::SeqCst);
+                    self.stop.kind.lock().unwrap().take();
+                    self.stop.reached.lock().unwrap().take();
                 });
                 // Each in a thread of its own, like in the app.
                 let does = scope.spawn(move || {
-                    let (there, done) = (there, Done(done));
-                    if there.recv().is_ok() {
+                    for (gap, steps, there, go_on, done) in others {
+                        if there.recv().is_err() {
+                            continue;
+                        }
+                        if matches!(gap, Gap::Running | Gap::Reaping) {
+                            *self.stop.alarm.lock().unwrap() = Some(go_on.clone());
+                        }
                         let mut go_on = Some(go_on);
-                        if gap == Gap::Saving {
-                            // The answer is there before the first write goes on. What it means can
-                            // only be saved after that.
-                            let (go_on, stop) = (go_on.take().unwrap(), self.stop.clone());
-                            let answered = move || {
-                                let told = stop.told.load(Ordering::SeqCst);
+                        // The request is over before the first write to this file goes on.
+                        let mut over_before = |file: &str| {
+                            let (go_on, stop) = (go_on.take(), self.stop.clone());
+                            let core = self.core.clone();
+                            let is_told = gap != Gap::Saving;
+                            let over = move || {
+                                let told = stop.told.load(Ordering::SeqCst) - usize::from(is_told);
                                 drop(go_on);
                                 let until = std::time::Instant::now() + Duration::from_secs(10);
-                                while stop.told.load(Ordering::SeqCst) == told {
+                                while stop.told.load(Ordering::SeqCst) == told
+                                    || !core.aggregator.is_done(kind.into())
+                                {
                                     assert!(std::time::Instant::now() < until, "no answer");
                                     std::thread::yield_now();
                                 }
                             };
-                            let file = self.pc.root().join(r"roaming\tokusa\settings.json");
-                            BEFORE_WRITE.set(Some((file, Box::new(answered))));
+                            BEFORE_WRITE.set(Some((self.pc.root().join(file), Box::new(over))));
+                        };
+                        const SETTINGS: &str = r"roaming\tokusa\settings.json";
+                        if gap == Gap::Saving {
+                            // What the answer means can only be saved after that.
+                            over_before(SETTINGS);
                         }
-                        let steps = other.steps(kind);
                         runtime().block_on(async {
                             for step in steps {
                                 if (Gap::Handed..=Gap::Saving).contains(&gap) {
                                     self.others_have_gone(kind);
                                 }
-                                self.step(step).await;
+                                match step {
+                                    Do::Slowly(&step) => {
+                                        over_before(match step {
+                                            Do::PickOther(_) => r"local\tokusa\cli-paths.json",
+                                            _ => SETTINGS,
+                                        });
+                                        self.step(step).await;
+                                    }
+                                    _ => self.step(step).await,
+                                }
+                                self.end_is_known(kind);
+                                self.stop.cards.lock().unwrap().push(self.card(kind));
                             }
                         });
                         BEFORE_WRITE.set(None);
+                        self.stop.alarm.lock().unwrap().take();
                         drop((go_on, done));
                     }
                 });
@@ -2148,11 +2384,48 @@ mod schedule {
             });
         }
 
-        /// Whoever was still waiting for its turn, and is not wanted any more, is gone at once.
+        fn card(&self, kind: CliKind) -> Card {
+            let snapshot = self.core.aggregator.snapshot();
+            let card = snapshot.services.get(&ServiceId::from(kind))?;
+            let is_late = card.sync.phase == SyncPhase::CleanupDelayed;
+            let is_unexpected = card.error_code == Some("unexpectedChild");
+            let times = [
+                card.sync.completed_at_ms,
+                card.sync.retry_at_ms,
+                card.sync.manual_at_ms,
+            ];
+            if is_late
+                && (times != [None; 3]
+                    || !is_unexpected && card.error_code != Some("cleanupDelayed"))
+            {
+                let mut wrong = self.stop.wrong.lock().unwrap();
+                wrong.get_or_insert(format!("late: {card:?}"));
+            }
+            Some((is_late, is_unexpected))
+        }
+
+        /// Whoever runs a request that nobody wants any more has heard of it. What was never handed
+        /// over has nothing that could take long.
+        fn end_is_known(&self, kind: CliKind) {
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            let is_known = || {
+                let aggregator = &self.core.aggregator;
+                let by = self.now.load(Ordering::SeqCst) + 3 * SECOND;
+                !aggregator.ending()[kind as usize]
+                    || (aggregator.ends_by(kind.into())).is_none_or(|at| at <= by || at == i64::MAX)
+            };
+            while !is_known() {
+                assert!(std::time::Instant::now() < until, "nobody has told it");
+                std::thread::yield_now();
+            }
+        }
+
+        /// Whoever was still waiting for its turn, and is not wanted any more, is gone at once. Whoever
+        /// had its turn before has its answer.
         fn others_have_gone(&self, kind: CliKind) {
             let until = std::time::Instant::now() + Duration::from_secs(10);
             let is_going =
-                |other: CliKind| other != kind && self.core.aggregator.ending()[other as usize];
+                |other: CliKind| other != kind && self.core.aggregator.is_between(other.into());
             while CliKind::ALL.into_iter().any(is_going) {
                 assert!(std::time::Instant::now() < until, "it is not gone");
                 std::thread::yield_now();
@@ -2161,6 +2434,7 @@ mod schedule {
 
         /// What the app does every second.
         async fn tick(&self) {
+            self.core.aggregator.look_at_runs();
             if self.core.aggregator.is_due() {
                 self.ask(Trigger::Scheduled, ALL_SERVICES).await;
             }
@@ -2196,7 +2470,14 @@ mod schedule {
 
         async fn act(&mut self, op: Do) {
             self.number.fetch_add(1, Ordering::SeqCst);
+            self.stop.cards.lock().unwrap().clear();
+            if let Some((request, kind, gaps)) = op.gaps() {
+                self.during(request, kind, gaps);
+                return self.look().await;
+            }
             match op {
+                // It was made like that.
+                Do::Connected => self.ask(Trigger::Scheduled, ALL_SERVICES).await,
                 Do::Restart => {
                     self.life.fetch_add(1, Ordering::SeqCst);
                     self.core = Self::start(
@@ -2210,10 +2491,6 @@ mod schedule {
                         &self.number,
                     );
                     self.ask(Trigger::Scheduled, ALL_SERVICES).await;
-                }
-                Do::During(request, kind, gap, other) => {
-                    self.during(request, kind, gap, other);
-                    self.look().await;
                 }
                 _ => self.step(op).await,
             }
@@ -2289,12 +2566,7 @@ mod schedule {
                     self.look().await;
                 }
                 Do::Folder(blocked) => {
-                    let folder = self.pc.root().join(r"local\tokusa\cli-work");
-                    fs::create_dir_all(&folder).unwrap();
-                    match blocked {
-                        true => fs::write(folder.join("file"), "mine").unwrap(),
-                        false => drop(fs::remove_file(folder.join("file"))),
-                    }
+                    self.litter(blocked);
                     self.look().await;
                 }
                 Do::Wait(seconds) => {
@@ -2305,12 +2577,36 @@ mod schedule {
                     poll(&self.core).await;
                 }
                 Do::Pass(ms) => drop(self.now.fetch_add(ms, Ordering::SeqCst)),
+                Do::Look(ms) => {
+                    self.now.fetch_add(ms, Ordering::SeqCst);
+                    self.tick().await;
+                }
+                Do::Check => self.look().await,
+                Do::Litter(there) => self.litter(there),
+                Do::Alarm(_) => {
+                    let (done, is_done) = channel();
+                    let alarm = self.stop.alarm.lock().unwrap().clone();
+                    alarm.expect("it runs").send(done).unwrap();
+                    is_done.recv().unwrap();
+                    self.tick().await;
+                }
                 Do::Other => {
                     let compact = !before.bar_compact;
                     self.update(json!({ "barCompact": compact })).await;
                 }
                 Do::Source(source) => self.update(json!({ "claudeSource": source })).await,
-                Do::Restart | Do::During(..) => unreachable!("not in a step"),
+                Do::Restart | Do::Connected | Do::During(..) | Do::Through(..) | Do::Slowly(_) => {
+                    unreachable!("not in a step")
+                }
+            }
+        }
+
+        fn litter(&self, there: bool) {
+            let folder = self.pc.root().join(r"local\tokusa\cli-work");
+            fs::create_dir_all(&folder).unwrap();
+            match there {
+                true => fs::write(folder.join("file"), "mine").unwrap(),
+                false => drop(fs::remove_file(folder.join("file"))),
             }
         }
 
@@ -2352,7 +2648,9 @@ mod schedule {
         /// Which step this is.
         number: usize,
         /// What else happens during the next request of this CLI, and when.
-        other: Option<(CliKind, Gap, Meanwhile)>,
+        others: Vec<(CliKind, Gap, Vec<Do>)>,
+        /// What the card says after each of these.
+        cards: Vec<Card>,
         /// When the last request was handed to a program.
         begun: i64,
         /// Something unexpected was there before that one ran, and it still has to be told.
@@ -2381,7 +2679,8 @@ mod schedule {
                 stuck: Vec::new(),
                 life: 0,
                 number: 0,
-                other: None,
+                others: Vec::new(),
+                cards: Vec::new(),
                 begun: 0,
                 is_early: false,
                 compact: false,
@@ -2397,7 +2696,7 @@ mod schedule {
         /// so only for those that could not run, or of which it only knows about something unexpected.
         fn look(&mut self, all: bool) {
             const ENVIRONMENT: Option<&str> = Some("environmentUnsupported");
-            let mut freed = 0;
+            let (mut freed, now) = (0, self.now);
             for (i, cli) in self.clis.iter_mut().enumerate() {
                 // Of one that runs, its answer will tell.
                 let runs = matches!(cli.stage, Stage::Runs(_, of) if of == cli.connection);
@@ -2418,7 +2717,7 @@ mod schedule {
                 freed += usize::from(known.is_some() && cli.error.is_none());
                 if cli.error.is_some() {
                     (cli.needs_user, cli.first, cli.is_unexpected) = (true, false, false);
-                    cli.take_back();
+                    cli.take_back(now);
                 }
             }
             if freed > 0 {
@@ -2464,9 +2763,10 @@ mod schedule {
                     self.ask(&[kind], Reason::Connected);
                 }
                 // It is connected, whether it is asked or not.
-                let is_there = |(it, gap, _): &mut _| (*it, *gap) == (kind, Gap::Confirmed);
-                if let Some((.., other)) = self.other.take_if(is_there) {
-                    self.meanwhile(kind, other);
+                let is_there = |(it, gap, _): &(_, _, _)| (*it, *gap) == (kind, Gap::Confirmed);
+                if let Some(i) = self.others.iter().position(is_there) {
+                    let (.., steps) = self.others.remove(i);
+                    self.meanwhile(kind, &steps);
                 }
             }
             self.there[i] &= !away;
@@ -2477,13 +2777,19 @@ mod schedule {
             for &kind in kinds {
                 let cli = &mut self.clis[kind as usize];
                 (cli.stage, cli.going) = (Stage::Decided(reason), true);
+                (cli.ends_by, cli.late, cli.odd) = (i64::MAX, false, false);
             }
-            let other = self.other.take_if(|(kind, ..)| kinds.contains(kind));
+            let is_asked = self.others.iter().all(|(kind, ..)| kinds.contains(kind));
+            let others = match is_asked {
+                true => std::mem::take(&mut self.others),
+                false => Vec::new(),
+            };
             let before = |account: &mut Self, now: CliKind, reached: &[Gap]| {
-                if let Some((kind, _, other)) = other.filter(|(_, gap, _)| reached.contains(gap)) {
-                    if kind == now {
+                for gap in reached {
+                    let is_there = |(kind, at, _): &&(_, _, _)| (kind, at) == (&now, gap);
+                    if let Some((.., steps)) = others.iter().find(is_there) {
                         account.count("something else in a gap");
-                        account.meanwhile(kind, other);
+                        account.meanwhile(now, steps);
                     }
                 }
             };
@@ -2495,6 +2801,7 @@ mod schedule {
                 let cli = &mut self.clis[kind as usize];
                 let is_wanted = cli.stage == Stage::Decided(reason);
                 (cli.going, cli.in_line) = (is_wanted, is_wanted);
+                cli.ends_by = cli.ends_by.min(self.now + 33 * SECOND);
             }
             for &kind in kinds {
                 let i = kind as usize;
@@ -2505,17 +2812,25 @@ mod schedule {
                     self.clis[i].stage = Stage::Runs(reason, of);
                     let run = (kind, self.now, reason, (self.life, of), self.number);
                     self.log.push(run);
-                    before(self, kind, &[Gap::Running, Gap::Reaping, Gap::Answered]);
+                    before(self, kind, &[Gap::Running]);
+                    if self.replies[i] == Reply::Child {
+                        self.warned(kind, of);
+                    }
+                    self.clis[i].ends(self.now);
+                    before(self, kind, &[Gap::Reaping]);
+                    if self.replies[i] == Reply::Unseen {
+                        self.warned(kind, of);
+                    }
+                    before(self, kind, &[Gap::Answered]);
                 } else if !std::mem::take(&mut self.is_early) {
                     // Whatever was there of it is gone now.
                     self.clis[i].going = false;
                     continue;
                 }
-                let is_saving =
-                    |(it, gap, _): &(CliKind, Gap, Meanwhile)| (*it, *gap) == (kind, Gap::Saving);
-                if let Some((.., other)) = other.filter(is_saving) {
+                let is_saving = |(it, gap, _): &&(_, _, _)| (*it, *gap) == (kind, Gap::Saving);
+                if let Some((.., steps)) = others.iter().find(is_saving) {
                     self.count("something else in a gap");
-                    self.answered_while(kind, reason, of, other);
+                    self.answered_while(kind, reason, of, steps);
                 } else {
                     self.has_ended(kind, reason, of);
                 }
@@ -2534,7 +2849,7 @@ mod schedule {
         ) -> bool {
             let i = kind as usize;
             let is_wanted = |account: &Self| account.clis[i].stage == Stage::Decided(reason);
-            let there = self.there;
+            let (there, of) = (self.there, self.clis[i].connection);
             // Not even looked for if it is not wanted any more.
             if !is_wanted(self) {
                 return false;
@@ -2558,6 +2873,8 @@ mod schedule {
                 if is_wanted(self) && !self.blocked {
                     before(self, kind, &[Gap::Ready]);
                 }
+                self.warned(kind, of);
+                self.clis[i].ends(self.now);
                 before(self, kind, &[Gap::Reaping, Gap::Answered]);
                 return false;
             }
@@ -2578,6 +2895,7 @@ mod schedule {
             }
             let of = (self.life, self.clis[i].connection);
             (self.stuck).push((kind, self.now, reason, of, self.number));
+            self.clis[i].ends(self.now);
             before(self, kind, &[Gap::Reaping, Gap::Answered]);
             if is_wanted(self) {
                 self.clis[i].stage = Stage::Idle;
@@ -2609,9 +2927,27 @@ mod schedule {
             }
         }
 
-        fn meanwhile(&mut self, kind: CliKind, other: Meanwhile) {
-            for step in other.steps(kind) {
-                self.aside(step);
+        fn meanwhile(&mut self, kind: CliKind, steps: &[Do]) {
+            for &step in steps {
+                if let Do::Slowly(&step) = step {
+                    // As soon as nobody wants it any more, nothing of it is there. The schedule may
+                    // ask again right after the change.
+                    self.clis[kind as usize].in_line = true;
+                    self.aside(step);
+                    self.clis[kind as usize].in_line = false;
+                } else {
+                    self.aside(step);
+                }
+                self.cards.push(self.clis[kind as usize].card());
+            }
+        }
+
+        /// Of the connection with this number.
+        fn warned(&mut self, kind: CliKind, of: u64) {
+            let cli = &mut self.clis[kind as usize];
+            let is_first = !std::mem::replace(&mut cli.odd, true);
+            if is_first && cli.connection == of && cli.on {
+                cli.warned();
             }
         }
 
@@ -2630,28 +2966,19 @@ mod schedule {
 
         /// The answer comes with the first write, before that is done, or after all of it if nothing
         /// is written.
-        fn answered_while(&mut self, kind: CliKind, reason: Reason, of: u64, other: Meanwhile) {
+        fn answered_while(&mut self, kind: CliKind, reason: Reason, of: u64, steps: &[Do]) {
             let mut is_there = false;
-            for step in other.steps(kind) {
-                if is_there {
-                    self.aside(step);
-                    continue;
-                }
+            for &step in steps {
                 let mut after = self.clone();
                 after.aside(step);
-                if after.saved() == self.saved() {
+                if is_there || after.saved() == self.saved() {
                     *self = after;
-                    continue;
+                } else {
+                    is_there = true;
+                    self.has_ended(kind, reason, of);
+                    self.step(step);
                 }
-                is_there = true;
-                self.has_ended(kind, reason, of);
-                self.step(step);
-                let is_unexpected =
-                    matches!(self.replies[kind as usize], Reply::Child | Reply::Early);
-                if is_unexpected && step == Do::Auto(kind, true) {
-                    // It was turned on before the unexpected program was known.
-                    self.clis[kind as usize].auto = false;
-                }
+                self.cards.push(self.clis[kind as usize].card());
             }
             if !is_there {
                 self.has_ended(kind, reason, of);
@@ -2678,17 +3005,24 @@ mod schedule {
 
         fn answered(&mut self, kind: CliKind, reason: Reason) {
             let cli = &mut self.clis[kind as usize];
-            let reply = self.replies[kind as usize];
+            let reply = match self.replies[kind as usize] {
+                reply @ (Reply::Early | Reply::Unseen) => reply,
+                _ if cli.odd => Reply::Child,
+                reply => reply,
+            };
             let was = cli.failure;
             cli.asked(self.begun, self.now, reply, reason);
             let step = cli.failure.map(|(_, step, _)| step);
+            let is_quick = matches!(cli.failure, Some((Failure::Quick, ..)));
             self.count(match (reason, was, step) {
+                _ if is_quick => "a first timeout of the schedule",
                 (Reason::Schedule, Some(_), Some(step)) if step > 1 => "a third failure in a row",
                 (Reason::Schedule, Some(_), Some(_)) => "a second failure in a row",
                 (_, Some(_), Some(_)) => "a failed retry by the user",
                 (_, _, Some(_)) => "a first failure",
                 _ if reply == Reply::Child => "an unexpected program",
                 _ if reply == Reply::Early => "an unexpected program before anything ran",
+                _ if reply == Reply::Unseen => "an unexpected program that is known at the end",
                 _ if reply == Reply::Login => "not signed in",
                 _ => "an answer",
             });
@@ -2696,6 +3030,9 @@ mod schedule {
 
         /// Whatever has to be asked by itself at this moment.
         fn tick(&mut self) {
+            for cli in &mut self.clis {
+                cli.late |= cli.going && self.now >= cli.ends_by;
+            }
             if !self.clis.iter().any(|cli| cli.is_due(self.now)) {
                 return;
             }
@@ -2707,16 +3044,26 @@ mod schedule {
 
         fn act(&mut self, op: Do) {
             self.number += 1;
-            let Do::During(request, kind, gap, other) = op else {
+            self.cards.clear();
+            let Some((request, kind, gaps)) = op.gaps() else {
                 return self.step(op);
             };
-            self.other = Some((kind, gap, other));
+            self.others = (gaps.into_iter())
+                .map(|(gap, mut steps)| match steps[0] {
+                    Do::Slowly(Do::PickOther(_)) => (kind, gap, steps),
+                    Do::Slowly(&step) => {
+                        steps[0] = step;
+                        (kind, Gap::Saving, steps)
+                    }
+                    _ => (kind, gap, steps),
+                })
+                .collect();
             self.step(match request {
                 Request::Connect => Do::On(kind),
                 Request::Sync => Do::Sync,
                 Request::Schedule(seconds) => Do::Wait(seconds),
             });
-            self.other = None;
+            self.others.clear();
             self.look(false);
             self.tick();
         }
@@ -2728,7 +3075,7 @@ mod schedule {
                     // Of one that is not connected there is nothing to turn on.
                     if cli.on && cli.auto != on {
                         // One that is running already is the first.
-                        let runs = matches!(cli.stage, Stage::Runs(..));
+                        let runs = matches!(cli.stage, Stage::Runs(_, of) if of == cli.connection);
                         (cli.auto, cli.first) = (on, on && !cli.needs_user && !runs);
                     }
                     self.look(true);
@@ -2750,13 +3097,13 @@ mod schedule {
                     self.connect(kind, true);
                 }
                 Do::Off(kind) => {
-                    self.clis[kind as usize].end();
+                    self.clis[kind as usize].end(self.now);
                     self.look(true);
                 }
                 Do::Source(source) => {
                     let by_cli = source == ClaudeSource::Cli;
                     if std::mem::replace(&mut self.by_cli, by_cli) != by_cli {
-                        self.clis[Claude as usize].end();
+                        self.clis[Claude as usize].end(self.now);
                     }
                     self.look(true);
                 }
@@ -2773,7 +3120,7 @@ mod schedule {
                     {
                         // Whatever was decided on was to run at the place of before.
                         cli.refused = None;
-                        cli.take_back();
+                        cli.take_back(self.now);
                     }
                     self.look(true);
                 }
@@ -2819,7 +3166,25 @@ mod schedule {
                     self.now += ms;
                     return;
                 }
-                Do::During(..) => unreachable!("not in a step"),
+                Do::Look(ms) => self.now += ms,
+                Do::Check => self.look(false),
+                Do::Litter(there) => {
+                    self.blocked = there;
+                    return;
+                }
+                Do::Alarm(kind) => {
+                    let Stage::Runs(_, of) = self.clis[kind as usize].stage else {
+                        unreachable!("it runs");
+                    };
+                    self.warned(kind, of);
+                }
+                Do::During(..) | Do::Through(..) | Do::Slowly(_) => unreachable!("not in a step"),
+                Do::Connected => {
+                    for cli in &mut self.clis {
+                        (cli.on, cli.connection) = (true, 1);
+                    }
+                    return;
+                }
                 Do::Restart => {
                     self.life += 1;
                     for cli in &mut self.clis {
@@ -2833,7 +3198,7 @@ mod schedule {
             // By the settings of now it has to have come already.
             for cli in &mut self.clis {
                 if cli.stage == Stage::Decided(Reason::Schedule) && !cli.has_come(self.now) {
-                    cli.take_back();
+                    cli.take_back(self.now);
                 }
             }
             self.tick();
@@ -2845,6 +3210,10 @@ mod schedule {
         for app in apps {
             if let Some(wrong) = app.stop.wrong.lock().unwrap().clone() {
                 return Some(wrong);
+            }
+            let cards = app.stop.cards.lock().unwrap().clone();
+            if cards != account.cards {
+                return Some(format!("cards: {cards:?} and not {:?}", account.cards));
             }
             let log = app.log.lock().unwrap().clone();
             let stuck = app.stop.stuck.lock().unwrap().clone();
@@ -3006,7 +3375,10 @@ mod schedule {
                     r.pick(&[Reply::Fails, Reply::Late, Reply::Stuck]),
                 )),
                 59..=63 => ops.push(Do::Next(kind, Reply::Fine)),
-                64..=67 => ops.push(Do::Next(kind, r.pick(&[Reply::Child, Reply::Early]))),
+                64..=67 => ops.push(Do::Next(
+                    kind,
+                    r.pick(&[Reply::Child, Reply::Early, Reply::Unseen]),
+                )),
                 68..=69 => ops.push(Do::Next(kind, Reply::Login)),
                 70..=71 => ops.push(Do::Next(kind, Reply::Limit)),
                 72..=73 => ops.push(Do::Next(kind, Reply::LimitFor(7))),
@@ -3035,7 +3407,9 @@ mod schedule {
 
     /// The step that went wrong, and what was wrong.
     fn check(pcs: &[Arc<Pc>; 2], ops: &[Do]) -> Result<Account, (usize, String)> {
-        let apps = [false, true].map(|late| App::new(pcs[late as usize].clone(), late));
+        let is_connected = ops.first() == Some(&Do::Connected);
+        let apps =
+            [false, true].map(|late| App::new(pcs[late as usize].clone(), late, is_connected));
         check_apps(apps, ops)
     }
 
@@ -3082,9 +3456,15 @@ mod schedule {
                 On(kind),
                 Wait(65),
                 Every(kind, interval),
-                Next(kind, Reply::Late),
+                Next(kind, Reply::Fails),
                 Auto(kind, true),
             ]
+        };
+        let late = |interval: i64, then: &[&[Do]]| {
+            let mut ops = fails(interval);
+            ops[3] = Next(kind, Reply::Late);
+            then.iter().for_each(|part| ops.extend_from_slice(part));
+            ops
         };
         let again = [Auto(kind, false), Auto(kind, true)];
         let anew = [Off(kind), On(kind), Auto(kind, true)];
@@ -3108,6 +3488,22 @@ mod schedule {
         // It has failed at 65. The third failure in a row is at 65 + 600 + 600 with an interval of
         // ten minutes, and it waits for twenty after that.
         vec![
+            ("a first timeout", late(600, &[]), Some(65 + 90)),
+            (
+                "a first timeout, then a longer interval, off and on, and connected again",
+                late(90, &[&[Every(kind, 600)], &again, &[Wait(40)], &anew]),
+                Some(65 + 90),
+            ),
+            (
+                "a second one",
+                late(600, &[&[Wait(90)]]),
+                Some(65 + 90 + 600),
+            ),
+            (
+                "a second one of the user",
+                late(90, &[&[Wait(70), Sync]]),
+                Some(65 + 70 + 300),
+            ),
             (
                 "a longer interval, then off and on",
                 with(90, &[&[Wait(30), Every(kind, 600), Wait(10)], &again]),
@@ -3433,7 +3829,7 @@ mod schedule {
                         };
                         let ops = with_a_gap((request, reply, gap, other));
                         // The schedule may be looked at before or after a change is dealt with.
-                        let app = App::new(pc.clone(), n % 2 == 1);
+                        let app = App::new(pc.clone(), n % 2 == 1, false);
                         let result = check_apps([app], &ops);
                         let (kind, why, auto) = request;
                         let name = format!(
@@ -3461,6 +3857,390 @@ mod schedule {
         }
         let first: Vec<_> = wrong.iter().take(6).collect();
         assert!(wrong.is_empty(), "{} of {all}: {first:#?}", wrong.len());
+    }
+
+    /// One thing that happens, or how far the request has come by then. None if it is over.
+    #[derive(Clone, Debug)]
+    enum Event {
+        Do(Vec<Do>),
+        At(Option<Gap>),
+    }
+
+    /// Some things of which the order is not known, except within each chain.
+    struct Bundle {
+        kind: CliKind,
+        request: Request,
+        /// What comes before all of it.
+        before: Vec<Do>,
+        chains: Vec<Vec<Event>>,
+        /// The first change after the request is slowly saved.
+        is_slow: bool,
+    }
+
+    impl Bundle {
+        /// Every order that there is, as the numbers of the chains. The first one is about the request.
+        /// Only what comes before a connection makes a difference for it.
+        fn orders(&self) -> Vec<Vec<usize>> {
+            fn go_on(left: &mut [usize], order: &mut Vec<usize>, all: &mut Vec<Vec<usize>>) {
+                if left.iter().all(|left| *left == 0) {
+                    all.push(order.clone());
+                }
+                for i in 0..left.len() {
+                    if left[i] > 0 {
+                        left[i] -= 1;
+                        order.push(i);
+                        go_on(left, order, all);
+                        order.pop();
+                        left[i] += 1;
+                    }
+                }
+            }
+            let mut left: Vec<_> = self.chains.iter().map(Vec::len).collect();
+            let (mut first, mut all) = (Vec::new(), Vec::new());
+            let is_asked = matches!(self.chains[0][0], Event::At(_));
+            if is_asked && self.request != Request::Connect {
+                left[0] -= 1;
+                first.push(0);
+            }
+            go_on(&mut left, &mut first, &mut all);
+            all
+        }
+
+        fn events(&self, order: &[usize]) -> Vec<Event> {
+            let mut chains: Vec<_> = self.chains.iter().map(|chain| chain.iter()).collect();
+            let next = |&i: &usize| chains[i].next().unwrap().clone();
+            order.iter().map(next).collect()
+        }
+
+        /// The steps of one order. None if it cannot be: something else has ended the request before
+        /// it came as far as that.
+        fn steps(&self, events: &[Event]) -> Option<Vec<Do>> {
+            let kind = self.kind;
+            let (mut ops, mut gaps) = (self.before.clone(), Vec::new());
+            let mut at = None;
+            let is_asked = events.iter().any(|event| matches!(event, Event::At(_)));
+            let mut is_over = !is_asked;
+            let mut is_slow = self.is_slow;
+            for event in events {
+                match event {
+                    Event::At(Some(gap)) => at = Some(*gap),
+                    Event::At(None) => {
+                        let gaps: &'static [_] = Box::leak(std::mem::take(&mut gaps).into());
+                        ops.push(Do::Through(self.request, kind, gaps));
+                        is_over = true;
+                    }
+                    Event::Do(steps) => match at.filter(|_| !is_over) {
+                        // Nothing runs then.
+                        None if matches!(steps[..], [Do::Alarm(_)]) => return None,
+                        None => ops.extend(steps),
+                        Some(gap) => {
+                            for &step in steps {
+                                let is_first = std::mem::take(&mut is_slow);
+                                // For one that has begun this is `Gap::Saving`.
+                                if is_first && gap > Gap::Ready {
+                                    return None;
+                                }
+                                // It is over before anything else is done.
+                                if self.is_slow && gaps.last().is_some_and(|(at, _)| *at != gap) {
+                                    return None;
+                                }
+                                gaps.push(match is_first {
+                                    true => (gap, Do::Slowly(Box::leak(Box::new(step)))),
+                                    false => (gap, step),
+                                });
+                            }
+                        }
+                    },
+                }
+            }
+            // It would be the same as without that.
+            if is_slow && self.is_slow {
+                return None;
+            }
+            let mut account = Account::new();
+            for &op in &ops {
+                if let Do::Through(_, _, gaps) = op {
+                    // It has run by then, or it never will.
+                    let is_early = |(gap, step): &(Gap, Do)| {
+                        matches!(step, Do::Alarm(_)) && !matches!(gap, Gap::Running | Gap::Reaping)
+                    };
+                    if gaps.iter().any(is_early) {
+                        return None;
+                    }
+                }
+                account.act(op);
+                if let Do::Through(_, _, gaps) = op {
+                    if account.cards.len() != gaps.len() {
+                        return None;
+                    }
+                }
+            }
+            // The other rules are the same after it, whatever the order was.
+            ops.extend([
+                Do::Folder(false),
+                Do::Next(kind, Reply::Fine),
+                Do::Source(ClaudeSource::Cli),
+                Do::On(kind),
+                Do::Look(64_999),
+                Do::Sync,
+                Do::Look(1),
+                Do::Sync,
+                Do::Auto(kind, true),
+                Do::Look(64_999),
+                Do::Look(1),
+            ]);
+            Some(ops)
+        }
+    }
+
+    /// Every order of all these bundles, for two apps each: one looks at the schedule before it deals
+    /// with a change, and one after that. `TOKUSA_GAP_ONE_OF` and the others are as for the gaps.
+    fn run_bundles(name: &str, bundles: &[Bundle]) {
+        let (mut cases, mut impossible) = (Vec::new(), 0);
+        for bundle in bundles {
+            for order in bundle.orders() {
+                let events = bundle.events(&order);
+                match bundle.steps(&events) {
+                    Some(ops) => cases.push((bundle, events, ops)),
+                    None => impossible += 1,
+                }
+            }
+        }
+        let possible = cases.len();
+        let one_of = setting("TOKUSA_GAP_ONE_OF").unwrap_or(1499) as usize;
+        let from = setting("TOKUSA_GAP_FROM").unwrap_or(0) as usize;
+        let cases: Vec<_> = cases.into_iter().skip(from).step_by(one_of).collect();
+        let threads = setting("TOKUSA_GAP_THREADS").unwrap_or(12) as usize;
+        let next = AtomicUsize::new(0);
+        let wrong: Mutex<Vec<(usize, String)>> = Mutex::default();
+        let checked = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for thread in 0..threads {
+                let (next, cases, wrong, checked) = (&next, &cases, &wrong, &checked);
+                scope.spawn(move || {
+                    let pcs = pcs(&format!("{name}-{thread}"));
+                    loop {
+                        let n = next.fetch_add(1, Ordering::SeqCst);
+                        let Some((bundle, events, ops)) = cases.get(n) else {
+                            break;
+                        };
+                        let result = check(&pcs, ops);
+                        checked.fetch_add(1, Ordering::SeqCst);
+                        let Err((_, what)) = result else {
+                            continue;
+                        };
+                        // What is still wrong without the others.
+                        let (mut events, mut what) = (events.clone(), what);
+                        for i in (0..events.len()).rev() {
+                            let mut fewer = events.clone();
+                            if matches!(fewer.remove(i), Event::At(_)) {
+                                continue;
+                            }
+                            let Some(ops) = bundle.steps(&fewer) else {
+                                continue;
+                            };
+                            if let Err((_, now)) = check(&pcs, &ops) {
+                                (events, what) = (fewer, now);
+                            }
+                        }
+                        let (kind, request) = (bundle.kind, bundle.request);
+                        let (before, slow) = (&bundle.before, bundle.is_slow);
+                        let text = format!(
+                            "{kind:?} {request:?} after {before:?}, slowly saved {slow}: {events:?}"
+                        );
+                        wrong.lock().unwrap().push((n, format!("{text}: {what}")));
+                    }
+                });
+            }
+        });
+        let (mut wrong, checked) = (wrong.into_inner().unwrap(), checked.into_inner());
+        wrong.sort();
+        let left_out = possible - checked;
+        let text = format!(
+            "{name}: {possible} orders are possible and {impossible} are not, {checked} checked for two \
+             apps each, {left_out} left out, {} wrong\n",
+            wrong.len()
+        );
+        if let Some(file) = std::env::var_os("TOKUSA_GAP_TABLE") {
+            let mut text = text.clone();
+            for (n, wrong) in &wrong {
+                let _ = writeln!(text, "{n} | {wrong}");
+            }
+            fs::write(Path::new(&file).with_extension(format!("{name}.txt")), text).unwrap();
+        }
+        let first: Vec<_> = wrong.iter().take(3).collect();
+        assert!(wrong.is_empty(), "{text}{first:#?}");
+        assert!(checked > 0);
+    }
+
+    fn one(op: Do) -> Event {
+        Event::Do(vec![op])
+    }
+
+    fn reaches(gaps: &[Gap]) -> Vec<Event> {
+        let gaps = gaps.iter().map(|&gap| Event::At(Some(gap)));
+        gaps.chain([Event::At(None)]).collect()
+    }
+
+    /// What asks this one next, and what comes before that.
+    fn asked_by(kind: CliKind, by_user: bool, reply: Reply) -> (Request, Vec<Do>) {
+        let mut before = vec![Do::Connected];
+        if by_user {
+            before.push(Do::Next(kind, reply));
+            return (Request::Sync, before);
+        }
+        before.extend([Do::Auto(kind, true), Do::Next(kind, reply)]);
+        before.push(Do::Pass(299_000));
+        (Request::Schedule(1), before)
+    }
+
+    /// After the first timeout of the schedule, everything that could move the next request, and one
+    /// millisecond before and at each moment that counts.
+    #[test]
+    fn whatever_comes_while_it_waits_to_ask_once_more() {
+        let mut bundles = Vec::new();
+        for kind in CliKind::ALL {
+            for (interval, other) in [(90, 600), (600, 90)] {
+                for reply in [Reply::Fails, Reply::Late] {
+                    let mut before = vec![Do::Connected];
+                    before.extend([Do::Every(kind, interval), Do::Next(kind, Reply::Late)]);
+                    before.extend([Do::Auto(kind, true), Do::Next(kind, reply)]);
+                    let anew = [Do::Off(kind), Do::On(kind), Do::Auto(kind, true)];
+                    bundles.push(Bundle {
+                        kind,
+                        request: Request::Sync,
+                        before,
+                        chains: vec![
+                            [64_999, 1, 24_999, 1].map(|ms| one(Do::Look(ms))).into(),
+                            vec![one(Do::Every(kind, other))],
+                            vec![Event::Do(vec![Do::Auto(kind, false), Do::Auto(kind, true)])],
+                            vec![Event::Do(anew.into())],
+                            vec![one(Do::Sync)],
+                        ],
+                        is_slow: false,
+                    });
+                }
+            }
+        }
+        run_bundles("quick", &bundles);
+    }
+
+    #[test]
+    fn whatever_comes_while_it_is_being_connected() {
+        let mut bundles = Vec::new();
+        for kind in CliKind::ALL {
+            let other = CliKind::ALL[(kind as usize + 1) % 3];
+            // Connecting Claude asks nothing.
+            let gaps: &[Gap] = match kind {
+                Claude => &[Gap::Confirmed],
+                _ => &[Gap::Confirmed, Gap::Shown],
+            };
+            bundles.push(Bundle {
+                kind,
+                request: Request::Connect,
+                before: Vec::new(),
+                chains: vec![
+                    reaches(gaps),
+                    vec![one(Do::Litter(true)), one(Do::Litter(false))],
+                    vec![one(Do::Cancel(kind))],
+                    vec![one(Do::Relocate(kind))],
+                    vec![one(Do::On(other))],
+                    vec![one(Do::Check)],
+                ],
+                is_slow: false,
+            });
+        }
+        run_bundles("connect", &bundles);
+    }
+
+    #[test]
+    fn whatever_takes_it_back_before_it_runs() {
+        let mut bundles = Vec::new();
+        for kind in CliKind::ALL {
+            for by_user in [false, true] {
+                for is_slow in [false, true] {
+                    let (request, before) = asked_by(kind, by_user, Reply::Fine);
+                    let gaps = [
+                        Gap::Checked,
+                        Gap::Making,
+                        Gap::Made,
+                        Gap::Ready,
+                        Gap::Running,
+                        Gap::Reaping,
+                    ];
+                    let mut chains = vec![
+                        reaches(&gaps),
+                        vec![one(Do::Off(kind)), one(Do::On(kind))],
+                        vec![one(Do::PickOther(kind))],
+                    ];
+                    if kind == Claude {
+                        let there = one(Do::Source(ClaudeSource::Statusline));
+                        chains.push(vec![there, one(Do::Source(ClaudeSource::Cli))]);
+                    }
+                    if !is_slow {
+                        chains.push(vec![one(Do::Other)]);
+                    }
+                    bundles.push(Bundle {
+                        kind,
+                        request,
+                        before,
+                        chains,
+                        is_slow,
+                    });
+                }
+            }
+        }
+        run_bundles("cancel", &bundles);
+    }
+
+    #[test]
+    fn whatever_comes_while_windows_ends_it() {
+        let mut bundles = Vec::new();
+        for kind in CliKind::ALL {
+            for by_user in [false, true] {
+                for reply in [Reply::Fine, Reply::Late, Reply::Unseen] {
+                    let (request, before) = asked_by(kind, by_user, reply);
+                    bundles.push(Bundle {
+                        kind,
+                        request,
+                        before,
+                        chains: vec![
+                            reaches(&[Gap::Reaping]),
+                            vec![one(Do::Off(kind)), one(Do::On(kind))],
+                            vec![one(Do::Auto(kind, true))],
+                            vec![one(Do::Sync)],
+                            vec![one(Do::Look(2_999)), one(Do::Look(1))],
+                        ],
+                        is_slow: false,
+                    });
+                }
+            }
+        }
+        run_bundles("end", &bundles);
+    }
+
+    #[test]
+    fn whatever_comes_with_an_unexpected_program() {
+        let mut bundles = Vec::new();
+        for kind in CliKind::ALL {
+            for reply in [Reply::Fine, Reply::Fails, Reply::Unseen] {
+                let (request, before) = asked_by(kind, false, reply);
+                bundles.push(Bundle {
+                    kind,
+                    request,
+                    before,
+                    chains: vec![
+                        reaches(&[Gap::Running, Gap::Reaping, Gap::Answered]),
+                        vec![one(Do::Alarm(kind)), one(Do::Alarm(kind))],
+                        vec![one(Do::Off(kind)), one(Do::On(kind))],
+                        vec![one(Do::Auto(kind, true))],
+                        vec![one(Do::Look(3_000))],
+                    ],
+                    is_slow: false,
+                });
+            }
+        }
+        run_bundles("alarm", &bundles);
     }
 
     #[test]
@@ -3531,7 +4311,7 @@ mod schedule {
         );
         // Whatever it is about has really happened.
         if runs >= 60 {
-            assert_eq!(counts.len(), 16, "{counts:?}");
+            assert_eq!(counts.len(), 18, "{counts:?}");
         }
     }
 }

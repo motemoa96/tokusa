@@ -166,6 +166,10 @@ impl QueryPermit {
         self.0
     }
 
+    pub fn reserved(&self) -> &Reserved {
+        &self.0
+    }
+
     #[cfg(test)]
     pub fn for_test(reserved: Reserved) -> Self {
         Self(reserved)
@@ -4413,6 +4417,10 @@ mod tests {
 
     /// The app on this PC, with these connected and refreshing themselves.
     fn core_on(pc: &Pc, kinds: &[CliKind]) -> Arc<Core> {
+        core_with(pc, kinds, crate::diagnostics::Log::default())
+    }
+
+    fn core_with(pc: &Pc, kinds: &[CliKind], log: crate::diagnostics::Log) -> Arc<Core> {
         let file = pc.root().join(r"roaming\tokusa\settings.json");
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         let mut on = serde_json::Map::new();
@@ -4424,9 +4432,36 @@ mod tests {
         });
         fs::write(&file, settings.to_string()).unwrap();
         let places = pc.places();
-        let aggregator = UsageAggregator::new(places.clone(), limits_file(pc));
+        let aggregator = UsageAggregator::new(places.clone(), limits_file(pc)).with_log(log);
         let store = SettingsStore::load(Some(file), absent());
         Arc::new(Core::new(store, aggregator, places, limits_file(pc)))
+    }
+
+    /// A log that is full and stuck holds up neither a request, nor saving, nor the end of the app.
+    #[tokio::test]
+    async fn nothing_waits_for_a_log_that_is_stuck() {
+        let pc = Pc::with_codex("log-stuck", "say MARK\n");
+        let (sheet, gate) = crate::diagnostics::tests::stuck("core");
+        let core = core_with(&pc, &[CliKind::Codex], sheet.log.clone());
+        let begun = std::time::Instant::now();
+        let plan = core.prepare_query(Trigger::Manual, ALL_SERVICES);
+        assert_eq!(plan.permits.len(), 1);
+        core.aggregator.run(plan.permits).await;
+        assert!(core.state().0.services[&ServiceId::Codex]
+            .error_code
+            .is_some());
+        let patch = json!({ "displayMode": "remaining", "enabledServices": { "codex": false } });
+        let _ = core.update(&patch, |_| unreachable!(), absent);
+        let saved = fs::read_to_string(pc.root().join(r"roaming\tokusa\settings.json")).unwrap();
+        let saved: Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved["displayMode"], "remaining");
+        assert_eq!(saved["enabledServices"]["codex"], false);
+        core.aggregator.quit();
+        assert!(begun.elapsed() < std::time::Duration::from_secs(20));
+        drop(core);
+        drop(gate);
+        // There was no room for it.
+        assert_eq!(sheet.close().len(), 33);
     }
 
     /// Why a request is not wanted any more although the connection is the same one.
@@ -4528,8 +4563,18 @@ mod tests {
         let (odd_now, act_now) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
         let (is_time, file) = (act_now.clone(), settings.clone());
         let (done, is_done) = channel();
+        // What is done in the thread of the watcher is done before the run looks at what it has heard.
+        // Otherwise the user could turn it on again right after that was known.
+        let is_acting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let acts = is_acting.clone();
         pc.interfere_oddly(odd_now.clone(), move |now| {
-            if is_time.lock().unwrap().take_if(|at| *at == now).is_none() {
+            let is_mine = is_time.lock().unwrap().take_if(|at| *at == now).is_some();
+            if !is_mine {
+                let until = std::time::Instant::now() + Duration::from_secs(10);
+                while now == Moment::Decided && acts.load(std::sync::atomic::Ordering::SeqCst) {
+                    assert!(std::time::Instant::now() < until);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 return;
             }
             let core = there.get().unwrap().upgrade().unwrap();
@@ -4584,6 +4629,7 @@ mod tests {
                 fine &= core.prepare_query(trigger, ALL_SERVICES).permits.is_empty();
             }
             done.send((fine, kept)).unwrap();
+            acts.store(false, std::sync::atomic::Ordering::SeqCst);
         });
         let on = json!({ key: true });
         let start = json!({
@@ -4639,6 +4685,10 @@ mod tests {
         wait(REST);
         *act_now.lock().unwrap() = Some(moment);
         *odd_now.lock().unwrap() = Some(odd);
+        is_acting.store(
+            moment == Moment::Watching,
+            std::sync::atomic::Ordering::SeqCst,
+        );
         query(&core, Trigger::Scheduled).await;
         let (fine, kept) = is_done.recv_timeout(Duration::from_secs(10)).expect(&case);
         ended(&core).await;
@@ -5131,6 +5181,101 @@ mod tests {
         }
     }
 
+    /// Windows takes long to end it, and that something was wrong is known before. The automatic refresh
+    /// is off, also in the file, while the program is still there. Once it is over, nothing is
+    /// told twice: whoever has turned it on meanwhile has turned it on.
+    #[test]
+    fn an_unexpected_program_is_told_before_the_end_of_the_run() {
+        let mut cases = Vec::new();
+        for kind in CliKind::ALL {
+            for moment in [
+                Moment::Suspended,
+                Moment::Ready,
+                Moment::Resumed,
+                Moment::Decided,
+            ] {
+                for odd in [Odd::Alarm, Odd::Stranger] {
+                    for again in [false, true] {
+                        cases.push((kind, moment, odd, again));
+                    }
+                }
+            }
+        }
+        side_by_side(A_FEW, cases, |(kind, moment, odd, again)| async move {
+            let case = format!("{kind:?} {moment:?} {odd:?} {again}");
+            let name = format!("soon-{}{}{}{again}", kind as u8, moment as u8, odd as u8);
+            let mut pc = Pc::answering(&name, kind);
+            let odd_now = Arc::new(Mutex::new(Some((odd, moment))));
+            let ((here, there), (go_on, wait)) = (channel(), channel::<()>());
+            let wait = Mutex::new(wait);
+            // The watcher may see it only after the program was let go.
+            let has_run = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let runs = has_run.clone();
+            // The first look after that is the one at the count, which comes before anything is ended.
+            pc.interfere_oddly(odd_now, move |now| {
+                if now == Moment::Resumed {
+                    runs.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if now == Moment::Reaped {
+                    here.send(()).unwrap();
+                    let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(20));
+                }
+            });
+            let core = core_on(&pc, &[kind]);
+            let told = Arc::downgrade(&core);
+            core.aggregator.on_change(move || {
+                if let Some(core) = told.upgrade() {
+                    core.settle();
+                }
+            });
+            let app = core.clone();
+            let asks = std::thread::spawn(move || {
+                let plan = app.prepare_query(Trigger::Manual, ALL_SERVICES);
+                let runtime = tokio::runtime::Builder::new_current_thread();
+                let runtime = { runtime }.enable_all().build().unwrap();
+                runtime.block_on(app.aggregator.run(plan.permits));
+            });
+            there.recv_timeout(Duration::from_secs(20)).expect(&case);
+            let key = kind.key();
+            let file = pc.root().join(r"roaming\tokusa\settings.json");
+            let saved = || {
+                let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                saved["autoRefresh"][key].clone()
+            };
+            let shown = || {
+                let (snapshot, view) = core.state();
+                let card = json!(snapshot)["services"][key].clone();
+                let auto = json!(view)["autoRefresh"][key].clone();
+                (
+                    card["errorCode"].clone(),
+                    auto,
+                    card["sync"]["phase"] == "running",
+                )
+            };
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while saved() != json!(false) {
+                assert!(std::time::Instant::now() < until, "{case}");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let off = (json!("unexpectedChild"), json!(false), true);
+            assert_eq!(shown(), off, "{case}");
+            if again {
+                let patch = json!({ "autoRefresh": { key: true } });
+                drop(core.update(&patch, no_run, absent));
+            }
+            go_on.send(()).unwrap();
+            asks.join().unwrap();
+            ended(&core).await;
+            core.settle();
+            // If it never ran, what the user has turned on begins as soon as nothing is left.
+            let begins = again && !has_run.load(std::sync::atomic::Ordering::SeqCst);
+            let wanted = (json!("unexpectedChild"), json!(again), begins);
+            assert_eq!((shown(), saved()), (wanted, json!(again)), "{case}");
+            assert_eq!(core.aggregator.is_due(), begins, "{case}");
+            pc.assert_nothing_is_running();
+        });
+    }
+
     /// Something of Windows takes long for one CLI: making its program, letting it go, ending it, or
     /// seeing that nothing is left. Nobody else waits for that. `TOKUSA_SLOW_MS` says how long, and
     /// `TOKUSA_SLOW_REPORT` names a file for what the others needed meanwhile.
@@ -5250,7 +5395,7 @@ mod tests {
     #[test]
     fn nothing_is_let_go_after_it_was_cancelled_during_a_slow_save() {
         let is_long = std::env::var_os("TOKUSA_SLOW_MS").is_some();
-        let half = Duration::from_millis(if is_long { 7900 } else { 400 });
+        let half = Duration::from_millis(if is_long { 15_400 } else { 400 });
         // One after the other, as only one file is written at a time.
         side_by_side(1, CliKind::ALL.to_vec(), |kind| {
             cancelled_during_a_slow_save(kind, half)

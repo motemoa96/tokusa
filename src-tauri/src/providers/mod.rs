@@ -6,15 +6,18 @@ mod job;
 mod process;
 mod timing;
 
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use tokusa_lib::claude_limits::LimitsFile;
 use tokusa_lib::settings_file::{ClaudeSource, CliSetup};
 
 use self::timing::{Counter, Gate, Moment, Now, Run, Runs, Timing};
 use crate::cli_paths::{CliKind, CliLocation};
+use crate::diagnostics::{Log, Track};
 use crate::models::{
     freshness, now_ms, FetchError, Freshness, Observation, ServiceId, ServiceStatus, ServiceView,
     SyncChoice, SyncPhase, SyncState, UsageSnapshot, UsageWindow, WindowAvailability,
@@ -32,8 +35,8 @@ pub use tests::{all_gone, pause, PAUSE};
 #[cfg(test)]
 pub use timing::Run as ServiceRun;
 
-/// One request, from the start of the CLI until all of its processes have ended.
-const REQUEST_LIMIT: Duration = Duration::from_secs(15);
+/// One request, from the start of the CLI until all of its processes have ended by themselves.
+const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 /// How long whoever looks all the time may miss a change.
 const LOOK_MS: i64 = 1000;
 /// By how much two readings of the clock and the counter may differ without the clock being set.
@@ -56,6 +59,9 @@ pub enum Provider {
 impl Provider {
     /// `run` is over as soon as it is dropped.
     async fn fetch(&self, now_ms: i64, run: Option<Run>) -> Result<Observation, FetchError> {
+        if let Some(run) = &run {
+            run.lasts(REQUEST_LIMIT);
+        }
         match self {
             #[cfg(test)]
             Self::NotConnected => Err(FetchError::Disabled),
@@ -67,7 +73,7 @@ impl Provider {
             }
             Self::Cli(kind, places) => {
                 let run = run.ok_or(FetchError::Disabled)?;
-                let deadline = Instant::now() + REQUEST_LIMIT;
+                let deadline = places.now() + REQUEST_LIMIT;
                 process::run(places.clone(), *kind, deadline, run).await
             }
             #[cfg(test)]
@@ -233,6 +239,16 @@ impl Slot {
         is_void
     }
 
+    /// There is an unexpected program, so nothing is asked by itself until the user turns that on again.
+    /// `was_held` if the settings hold it back already.
+    fn turn_off(&mut self, was_held: bool) {
+        self.turned_off = true;
+        self.first = false;
+        self.held = was_held || self.outcome == Some(Outcome::Held);
+        self.unexpected = Some(Outcome::TurnedOff);
+        self.error = Some(FetchError::UnexpectedChild);
+    }
+
     /// `policy` tells whether the settings hold it back already.
     fn finish(
         &mut self,
@@ -250,11 +266,8 @@ impl Slot {
                 self.held = false;
                 self.outcome = Some(Outcome::Lifted);
             }
-            Err(FetchError::UnexpectedChild) => {
-                self.turned_off = true;
-                self.held = was_held || self.outcome == Some(Outcome::Held);
-                self.unexpected = Some(Outcome::TurnedOff);
-            }
+            // `turn_off` has told that, maybe long before the end.
+            Err(FetchError::UnexpectedChild) => {}
             Err(error) => {
                 self.held |= needs_user(error, runs) || was_held;
                 if self.held {
@@ -367,11 +380,12 @@ impl Slot {
             // Looked up once at the start. After that, `poll` sees whatever is new.
             return self.sync.completed_at_ms.is_none().then_some(at_once);
         }
-        let next = match self.from {
+        let next = match (self.timing.failure_ends(policy.interval_ms[i]), self.from) {
+            (Some(failure), _) => failure,
             _ if self.first => at_once,
-            Some(from) => Moment::Count(from + policy.interval_ms[i]),
+            (None, Some(from)) => Moment::Count(from + policy.interval_ms[i]),
             // It is running, or nothing has turned it on yet.
-            None => return None,
+            (None, None) => return None,
         };
         let next = next
             .later(self.timing.ends(policy.interval_ms[i]), &times.now)
@@ -390,8 +404,11 @@ impl Slot {
     }
 
     /// Whether something is on its way that will tell more: a request, or for a CLI also one that
-    /// begins right now.
+    /// begins right now. Not once it takes too long to end, as nobody knows when that will be.
     fn is_busy(&self, policy: &Policy, i: usize, times: &Times) -> bool {
+        if times.is_late(policy, i) {
+            return false;
+        }
         let begins = self.first && self.is_due(policy, i, times);
         let ends = policy.runs_cli(i) && times.going[i];
         self.is_running() || ends || (policy.runs_cli(i) && begins)
@@ -404,6 +421,7 @@ impl Slot {
 
     fn view(&self, policy: &Policy, i: usize, times: &Times) -> ServiceView {
         let (now_ms, busy) = (times.now.ms, self.is_busy(policy, i, times));
+        let late = times.is_late(policy, i);
         let waiting = policy.waiting[i];
         // Also after a restart, when nobody has been told yet, and before what can wait.
         let missing = (waiting == Some(CliSetup::ChooseRequired)).then_some(FetchError::MissingCli);
@@ -439,6 +457,7 @@ impl Slot {
         let five_hour = visible(self.observation.and_then(|o| o.five_hour));
         let weekly = visible(self.observation.and_then(|o| o.weekly));
         let status = match error {
+            _ if late => ServiceStatus::Error,
             Some(FetchError::Disabled) => ServiceStatus::Disabled,
             Some(_) => ServiceStatus::Error,
             None if stale => ServiceStatus::Stale,
@@ -447,20 +466,28 @@ impl Slot {
             None => ServiceStatus::Idle,
         };
         // While it is asked, nobody knows when it will be asked next.
-        let told = |moment: Option<Moment>| moment.filter(|_| !busy).map(|at| at.shown(&times.now));
+        let told = |moment: Option<Moment>| {
+            let known = moment.filter(|_| !busy && !late);
+            known.map(|at| at.shown(&times.now))
+        };
         let due = self.due(policy, i, times).filter(|_| policy.runs_cli(i));
         let phase = match self.sync.phase {
+            _ if late => SyncPhase::CleanupDelayed,
             _ if busy => SyncPhase::Running,
             phase => phase,
         };
         ServiceView {
             status,
-            error_code: error.and_then(FetchError::code),
+            error_code: match error {
+                Some(FetchError::UnexpectedChild) => FetchError::UnexpectedChild.code(),
+                _ if late => Some("cleanupDelayed"),
+                _ => error.and_then(FetchError::code),
+            },
             sync: SyncState {
                 phase,
+                completed_at_ms: self.sync.completed_at_ms.filter(|_| !late),
                 retry_at_ms: told(due),
                 manual_at_ms: told(self.free(policy, i, times)),
-                ..self.sync
             },
             observed_at_ms,
             five_hour,
@@ -491,8 +518,16 @@ fn needs_user(error: FetchError, runs_claude: bool) -> bool {
 struct Times {
     now: Now,
     going: [bool; 3],
+    /// Still there, although it should have ended long ago.
+    late: [bool; 3],
     /// From when on they may run again, by the counter.
     next: [Option<i64>; 3],
+}
+
+impl Times {
+    fn is_late(&self, policy: &Policy, i: usize) -> bool {
+        policy.runs_cli(i) && self.late[i]
+    }
 }
 
 /// One service that may be asked once, decided for one moment and one reason. Until this is used up
@@ -516,6 +551,10 @@ struct Asks {
 impl Reserved {
     pub fn id(&self) -> ServiceId {
         self.id
+    }
+
+    fn late(&self) -> Option<Arc<AtomicBool>> {
+        self.asks.as_ref().map(|asks| asks.gate.late())
     }
 }
 
@@ -548,8 +587,18 @@ impl State {
                 ahead,
             },
             going: self.runs.each_ref().map(Runs::is_going),
+            late: self.late(),
             next: self.runs.each_ref().map(Runs::next),
         }
+    }
+
+    /// Which are there for too long. One that has ended since stays so until its answer is noted, as
+    /// it would seem to go on normally in between.
+    fn late(&self) -> [bool; 3] {
+        std::array::from_fn(|i| {
+            let gate = self.slots[i].gate();
+            self.runs[i].is_late() || gate.is_some_and(|gate| gate.is_late())
+        })
     }
 
     /// What the answer to a request means for its service.
@@ -576,7 +625,7 @@ impl State {
         for (i, slot) in self.slots.iter_mut().enumerate().filter(|(i, _)| among[*i]) {
             slot.set_clock(now_ms);
             let is_busy = slot.is_busy(&policy, i, &times);
-            if !is_busy && !slot.is_syncable(&policy, i) {
+            if times.is_late(&policy, i) || (!is_busy && !slot.is_syncable(&policy, i)) {
                 continue;
             }
             let this = match slot.free(&policy, i, &times) {
@@ -605,6 +654,8 @@ type Listener = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
 
 /// How a run tells that there was an unexpected program. Nobody has to wait for that run any more.
 pub struct Alarm {
+    /// Known already, before the end of the run.
+    is_raised: AtomicBool,
     i: usize,
     /// Of the connection it is for.
     generation: u64,
@@ -616,14 +667,52 @@ pub struct Alarm {
 }
 
 impl Alarm {
-    /// Nothing is asked by itself from now on, unless this is about an older connection.
+    /// Nothing is asked by itself from now on, unless this is about an older connection. The run goes
+    /// on until nothing is left of it. Counts only once.
     pub fn raise(&self) {
+        let mut state = self.state.lock().unwrap();
+        if self.is_raised.load(Ordering::SeqCst) || !self.turn_off(&mut state) {
+            return;
+        }
+        drop(state);
+        self.is_raised.store(true, Ordering::SeqCst);
+        // To save that can take long, and ending the program does not wait for it. If there is no
+        // thread for it, `show` still comes.
+        let on_change = self.on_change.clone();
+        let _ = std::thread::Builder::new().spawn(move || tell(&on_change));
+    }
+
+    fn turn_off(&self, state: &mut State) -> bool {
+        let was_held = state.policy.held[self.i];
+        let slot = &mut state.slots[self.i];
+        let is_its_own = slot.generation == self.generation;
+        if is_its_own {
+            slot.turn_off(was_held);
+        }
+        is_its_own
+    }
+
+    /// Whether the connection it is for is still there.
+    pub fn is_current(&self) -> bool {
+        self.state.lock().unwrap().slots[self.i].generation == self.generation
+    }
+
+    /// Nothing is left of it.
+    pub fn finish(&self) {
         let at = ((self.clock)(), (self.counter)());
         let mut state = self.state.lock().unwrap();
-        if state.slots[self.i].generation == self.generation {
-            let result = Err(FetchError::UnexpectedChild);
-            state.finish(self.i, result, self.trigger, at);
+        let is_known = self.is_raised.load(Ordering::SeqCst);
+        if state.slots[self.i].generation != self.generation {
+            return;
         }
+        if !is_known {
+            self.turn_off(&mut state);
+        }
+        // The user may have turned it on again since it was raised, and knows about it then.
+        let first = state.slots[self.i].first;
+        let result = Err(FetchError::UnexpectedChild);
+        state.finish(self.i, result, self.trigger, at);
+        state.slots[self.i].first = first;
     }
 
     /// Lets the settings and the screens follow.
@@ -639,7 +728,7 @@ fn tell(on_change: &Listener) {
 }
 
 /// Everything of which the screens have to follow a change that nobody has asked for.
-type Shown = (i64, Option<SyncChoice>, [Option<i64>; 3]);
+type Shown = (i64, Option<SyncChoice>, [Option<i64>; 3], [bool; 3]);
 
 /// What was there at the last look, for whoever looks every second.
 #[derive(Default)]
@@ -662,6 +751,9 @@ pub struct UsageAggregator {
     counter: Counter,
     state: Arc<Mutex<State>>,
     on_change: Listener,
+    /// Whoever waits for a request hears every second that it was looked for what is late.
+    late_told: Arc<Notify>,
+    log: Log,
 }
 
 impl UsageAggregator {
@@ -705,7 +797,14 @@ impl UsageAggregator {
             counter: Arc::new(counter),
             state: Arc::default(),
             on_change: Arc::default(),
+            late_told: Arc::default(),
+            log: Log::default(),
         }
+    }
+
+    /// Where the errors of the CLIs are noted.
+    pub fn with_log(self, log: Log) -> Self {
+        Self { log, ..self }
     }
 
     /// `listener` runs whenever a request starts or one service is done.
@@ -897,11 +996,71 @@ impl UsageAggregator {
 
     /// Changes whenever the screens have to be drawn again although nobody was asked: a value or
     /// a wait has ended, or the last value of a service is another minute old. That one also counts
-    /// after an error, when nothing else in the snapshot changes.
+    /// after an error, when nothing else in the snapshot changes. The same goes for a run that takes
+    /// too long to end.
     pub fn shown(&self) -> Shown {
         let snapshot = self.snapshot();
         let minutes = snapshot.last_value_minutes((self.clock)());
-        (snapshot.updated_at_ms, self.sync_choice(), minutes)
+        let late = self.state.lock().unwrap().late();
+        (snapshot.updated_at_ms, self.sync_choice(), minutes, late)
+    }
+
+    /// Looks which runs take too long to end. Only this makes one late, and only its end changes that.
+    pub fn look_at_runs(&self) {
+        let count = (self.counter)();
+        let state = self.state.lock().unwrap();
+        let runs = state.runs.iter().zip(&state.slots);
+        let late = runs.filter_map(|(runs, slot)| {
+            let track = runs.look(count)?;
+            (track.generation == slot.generation).then_some(track)
+        });
+        let late: Vec<_> = late.collect();
+        drop(state);
+        late.iter().for_each(|track| track.is_late());
+    }
+
+    /// Whoever waits for a request looks whether `look_at_runs` has found it to be late.
+    pub fn tell_late(&self) {
+        self.late_told.notify_waiters();
+    }
+
+    /// Asks for these, and waits for the end or until any of them was found to be late, also if that
+    /// one has ended meanwhile. `ask` goes on by itself then. The state from then on says so too, or
+    /// something newer. The screens may be told before or after that.
+    pub async fn ask_or_late<F>(
+        &self,
+        permits: Vec<QueryPermit>,
+        ask: impl FnOnce(Vec<QueryPermit>) -> F,
+    ) where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let late: Vec<_> = (permits.iter())
+            .filter_map(|permit| permit.reserved().late())
+            .collect();
+        // Hears everything from here on, before anything runs.
+        let mut told = std::pin::pin!(self.late_told.notified());
+        let mut asking = tokio::spawn(ask(permits));
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut asking => return,
+                () = &mut told => {}
+            }
+            told.set(self.late_told.notified());
+            if late.iter().any(|late| late.load(Ordering::SeqCst)) {
+                return;
+            }
+        }
+    }
+
+    /// tokusa ends. Whatever still runs is told to end, and nothing begins any more. Waits for nothing.
+    pub fn quit(&self) {
+        let mut state = self.state.lock().unwrap();
+        (state.policy.revision, state.policy.allowed) = (u64::MAX, false);
+        for slot in &mut state.slots {
+            slot.void();
+            slot.request = None;
+        }
     }
 
     /// The clock of everything that is asked.
@@ -914,6 +1073,34 @@ impl UsageAggregator {
     pub fn ending(&self) -> [bool; 3] {
         let state = self.state.lock().unwrap();
         std::array::from_fn(|i| state.runs[i].is_going() && !state.slots[i].is_running())
+    }
+
+    /// Nothing of what was asked is left, and everybody has its answer.
+    #[cfg(test)]
+    pub fn is_done(&self, id: ServiceId) -> bool {
+        let state = self.state.lock().unwrap();
+        let i = id as usize;
+        !state.runs[i].is_going() && !state.slots[i].is_running()
+    }
+
+    /// Something of its last request is left that nobody waits for, or its answer has not been noted.
+    #[cfg(test)]
+    pub fn is_between(&self, id: ServiceId) -> bool {
+        let state = self.state.lock().unwrap();
+        let i = id as usize;
+        state.runs[i].is_going() != state.slots[i].is_running()
+    }
+
+    /// By when what is left of the last request should have ended.
+    #[cfg(test)]
+    pub fn ends_by(&self, id: ServiceId) -> Option<i64> {
+        self.state.lock().unwrap().runs[id as usize].ends_by()
+    }
+
+    /// The number of its connection.
+    #[cfg(test)]
+    pub fn connection(&self, id: ServiceId) -> u64 {
+        self.state.lock().unwrap().slots[id as usize].generation
     }
 
     /// Which connections may be asked once the time for it has come, by generation.
@@ -1000,7 +1187,8 @@ impl UsageAggregator {
             });
             let begin = || {
                 let run = runs[i].begin(self.counter.clone(), gate.clone(), places[i].take());
-                let run = run.with(Alarm {
+                let alarm = Alarm {
+                    is_raised: AtomicBool::new(false),
                     i,
                     generation,
                     trigger,
@@ -1008,7 +1196,14 @@ impl UsageAggregator {
                     counter: self.counter.clone(),
                     state: self.state.clone(),
                     on_change: self.on_change.clone(),
-                });
+                };
+                let track = Track::new(
+                    self.log.clone(),
+                    (id.kind(), trigger, generation),
+                    self.clock.clone(),
+                    self.counter.clone(),
+                );
+                let run = run.with(alarm, track);
                 #[cfg(test)]
                 let run = run.because(trigger, generation);
                 run
@@ -1181,6 +1376,7 @@ impl UsageAggregator {
 pub mod tests {
     use super::process::tests::{answer, weekly as weekly_window, Pc, HELLO};
     use super::*;
+    use crate::diagnostics::tests::{sample, stuck, Sheet};
     use crate::models::{AppPayload, RuntimeState, SettingsView, WindowKind};
     use crate::settings::tests::look;
     use crate::settings::{RunState, SettingsStore};
@@ -1235,7 +1431,7 @@ pub mod tests {
 
     /// Like `process::run`: whoever does the work cannot be stopped, only told.
     pub async fn run_staged(staged: Staged, run: Run) -> FakeResult {
-        let (sender, events) = std::sync::mpsc::channel();
+        let (sender, events) = job::Events::new(Default::default());
         let cancel = process::Cancel::new(&run, sender);
         let turn = TURN.with(Arc::clone).lock_owned().await;
         pause().await;
@@ -2426,6 +2622,8 @@ pub mod tests {
         id: ServiceId,
         cli: Fake,
         file: Fake,
+        /// What the others would answer. They are off unless a test turns them on.
+        others: Fake,
         count: Arc<AtomicI64>,
         ahead: Arc<AtomicI64>,
         aggregator: Arc<UsageAggregator>,
@@ -2439,12 +2637,13 @@ pub mod tests {
             let (count, ahead) = (Arc::new(AtomicI64::new(0)), Arc::new(AtomicI64::new(NOW)));
             let (now, counter, set) = (count.clone(), count.clone(), ahead.clone());
             let file = Fake::new(weekly(77.0, NOW));
+            let others = Fake::new(weekly(55.0, NOW));
             let mut providers = [
                 Provider::Fake(file.clone()),
-                Provider::NotConnected,
-                Provider::NotConnected,
+                Provider::Fake(others.clone()),
+                Provider::Fake(others.clone()),
             ];
-            let mut claude_cli = Provider::NotConnected;
+            let mut claude_cli = Provider::Fake(others.clone());
             match id {
                 ServiceId::Claude => claude_cli = provider,
                 _ => providers[id as usize] = provider,
@@ -2467,6 +2666,7 @@ pub mod tests {
                 id,
                 cli,
                 file,
+                others,
                 count,
                 ahead,
                 aggregator,
@@ -2858,14 +3058,14 @@ pub mod tests {
     /// of the hidden ones, the tooltip and whether a click really leads to a request.
     const EVERY_STATE: [(&str, usize, usize, u64); 4] = [
         ("claude", 210, 30, 0x9150_76b4_3469_4713),
-        ("codex", 6480, 384, 0x6a79_9bdc_6b5d_c065),
-        ("antigravity", 6480, 384, 0x6a79_9bdc_6b5d_c065),
-        ("claude cli", 7200, 432, 0xc1cc_fdca_7de5_7205),
+        ("codex", 7200, 384, 0xe32f_cfa7_911a_a8a5),
+        ("antigravity", 7200, 384, 0xe32f_cfa7_911a_a8a5),
+        ("claude cli", 7920, 432, 0x59d5_41ab_035d_2a45),
     ];
 
     #[test]
     fn in_every_state_a_sync_is_offered_exactly_if_it_would_ask() {
-        const ALL: [&str; 20] = [
+        const ALL: [&str; 22] = [
             "rest",
             "done",
             "running",
@@ -2884,6 +3084,8 @@ pub mod tests {
             "environment",
             "cleared",
             "replaced",
+            "delayed",
+            "strayed",
             "blocked",
             "strange",
         ];
@@ -2900,7 +3102,7 @@ pub mod tests {
                 .filter(|&(n, query)| match name {
                     "claude" => n < 8 && query != "limited",
                     "claude cli" => true,
-                    _ => n < 18,
+                    _ => n < 20,
                 });
             // FNV-1a.
             let (mut states, mut offered, mut sum) = (0, 0, 0xcbf2_9ce4_8422_2325_u64);
@@ -2953,7 +3155,7 @@ pub mod tests {
         assert_eq!(found, EVERY_STATE);
         assert_eq!(
             found.iter().map(|(_, states, ..)| states).sum::<usize>(),
-            20_370
+            22_530
         );
     }
 
@@ -2993,6 +3195,8 @@ pub mod tests {
         aggregator.apply(policy);
         let gate = Gate::new();
         gate.begin(|| Ok(())).unwrap();
+        // Still there until the end.
+        let mut late = None;
         {
             let mut state = aggregator.state.lock().unwrap();
             let state = &mut *state;
@@ -3012,6 +3216,7 @@ pub mod tests {
                 "waits" | "waited" => Some(FetchError::Unavailable),
                 "blocked" => Some(FetchError::TrafficRestricted),
                 "strange" => Some(FetchError::UnsupportedResponse),
+                "strayed" => Some(FetchError::UnexpectedChild),
                 _ => None,
             };
             let ago = match query {
@@ -3052,6 +3257,12 @@ pub mod tests {
             }
             if has_value {
                 slot.observation = weekly(82.0, NOW).ok();
+            }
+            if matches!(query, "delayed" | "strayed") {
+                let run = state.runs[i].begin(Arc::new(|| 0), gate.clone(), None);
+                run.lasts(Duration::ZERO);
+                state.runs[i].look(count);
+                late = Some(run);
             }
         }
         let offers = |choice| choice == Some(SyncChoice::Possible);
@@ -3094,6 +3305,7 @@ pub mod tests {
         let asks = asked.iter().any(|asked| asked.id() == id);
         let what = (query, settings_state, resume, held, manual, setup);
         assert_eq!([menu, hidden, tooltip], [asks; 3], "{id:?} {what:?}");
+        drop(late);
         asks
     }
 
@@ -3102,7 +3314,7 @@ pub mod tests {
     #[tokio::test]
     async fn turning_it_off_and_on_does_not_shorten_the_wait_after_a_failure() {
         for id in ServiceId::ALL {
-            let rig = CliRig::new(id, Fake::new(Err(FetchError::Timeout)), true);
+            let rig = CliRig::new(id, Fake::new(FAILED), true);
             rig.every(90 * SECOND);
             assert_eq!(rig.asked(Trigger::Scheduled).await, 1);
             rig.at(30 * SECOND);
@@ -3267,7 +3479,7 @@ pub mod tests {
             for (result, from, due) in [
                 (FAILED, 10 * MINUTE, FIVE),
                 (FAILED, 90 * SECOND, FIVE),
-                (Err(FetchError::Timeout), 3 * MINUTE, FIVE),
+                (FAILED, 3 * MINUTE, FIVE),
                 (limited, 90 * SECOND, 7 * MINUTE),
             ] {
                 let rig = CliRig::new(id, Fake::new(result), true);
@@ -4079,6 +4291,1938 @@ pub mod tests {
             assert_eq!(rig.asked(Trigger::Scheduled).await, 1);
             assert_eq!(rig.phase().1, Some(NOW + at + interval.max(FIVE)));
         }
+    }
+
+    const LATE: FakeResult = Err(FetchError::Timeout);
+    const QUICK: i64 = 90 * SECOND;
+
+    impl CliRig {
+        /// One request that ends at this moment, and not before.
+        async fn ends_at(&self, trigger: Trigger, ms: i64) {
+            while let Ok(permit) = self.cli.gate.try_acquire() {
+                permit.forget();
+            }
+            let (before, aggregator) = (self.cli.calls(), self.aggregator.clone());
+            let asks = tokio::spawn(async move { aggregator.query_all(trigger).await });
+            settle().await;
+            self.at(ms);
+            self.cli.gate.add_permits(1000);
+            asks.await.unwrap();
+            assert_eq!(self.cli.calls() - before, 1);
+        }
+        /// By itself, one millisecond before this moment not at all and then once.
+        async fn asks_itself_at(&self, ms: i64, case: &str) {
+            assert_eq!(self.phase().1, Some(NOW + ms), "{case}");
+            for (at, asked) in [(ms - 1, 0), (ms, 1), (ms, 0)] {
+                self.at(at);
+                for (trigger, asked) in [(Trigger::Scheduled, asked), (Trigger::SettingsChange, 0)]
+                {
+                    assert_eq!(self.asked(trigger).await, asked, "{case}: {trigger:?} {at}");
+                }
+            }
+        }
+    }
+
+    /// Whatever the interval is: once, 90 seconds after the end of the first one. After that, or if it
+    /// was another failure, the steps are the same as ever.
+    #[tokio::test]
+    async fn after_the_first_timeout_of_the_schedule_it_asks_once_more_soon() {
+        let all = |id| INTERVALS.map(|interval| (id, interval));
+        for (id, interval) in ServiceId::ALL.into_iter().flat_map(all) {
+            for then in [LATE, FAILED] {
+                let case = format!("{id:?} {interval} {then:?}");
+                let rig = CliRig::new(id, Fake::new(LATE), true);
+                rig.every(interval);
+                rig.ends_at(Trigger::Scheduled, 31 * SECOND).await;
+                let mut done = 31 * SECOND;
+                assert_eq!(rig.manual(), Some(NOW + done + REST), "{case}");
+                rig.cli.set(then);
+                done += QUICK;
+                rig.asks_itself_at(done, &case).await;
+                for step in [5, 10, 20, 40, 60, 60] {
+                    done += interval.max(step * MINUTE);
+                    rig.asks_itself_at(done, &case).await;
+                }
+                // After a success it is a first one again.
+                rig.cli.set(weekly(3.0, NOW));
+                done += 60 * MINUTE;
+                rig.asks_itself_at(done, &case).await;
+                rig.cli.set(LATE);
+                done += interval;
+                rig.asks_itself_at(done, &case).await;
+                rig.asks_itself_at(done + QUICK, &case).await;
+            }
+            let rig = CliRig::new(id, Fake::new(FAILED), true);
+            rig.every(interval);
+            assert_eq!(rig.asked(Trigger::Scheduled).await, 1);
+            rig.cli.set(LATE);
+            let first = interval.max(FIVE);
+            rig.asks_itself_at(first, "after another failure").await;
+            let second = first + interval.max(10 * MINUTE);
+            rig.asks_itself_at(second, "the second step").await;
+        }
+    }
+
+    /// Only the first failure of the schedule, and only if there was no answer in time.
+    #[tokio::test]
+    async fn nothing_else_makes_it_ask_so_soon() {
+        for id in ServiceId::ALL {
+            for interval in INTERVALS {
+                // The user has asked, by the button or by connecting.
+                let rig = CliRig::new(id, Fake::new(LATE), false);
+                rig.every(interval);
+                assert_eq!(rig.asked(Trigger::Manual).await, 1);
+                rig.auto(true);
+                let case = format!("{id:?} {interval}");
+                rig.asks_itself_at(interval.max(FIVE), &case).await;
+                if id != ServiceId::Claude {
+                    let rig = CliRig::new(id, Fake::new(LATE), false);
+                    rig.connect(false);
+                    rig.connect(true);
+                    assert_eq!(rig.asked(Trigger::SettingsChange).await, 1);
+                    rig.every(interval);
+                    rig.auto(true);
+                    rig.asks_itself_at(interval.max(FIVE), &case).await;
+                }
+                // It was off by the time it ended, and nothing asks then.
+                let rig = CliRig::new(id, Fake::new(LATE), true);
+                rig.every(interval);
+                rig.ends_at(Trigger::Scheduled, 0).await;
+                rig.auto(false);
+                for at in [QUICK, FIVE, 60 * MINUTE] {
+                    rig.at(at);
+                    assert_eq!(rig.asked(Trigger::Scheduled).await, 0, "{case}");
+                }
+                for (error, due) in [
+                    (LIMITED, Some(interval.max(FIVE))),
+                    (Err(FetchError::UnexpectedChild), None),
+                    (Err(FetchError::AuthRequired), None),
+                    (Err(FetchError::Disabled), Some(interval)),
+                ] {
+                    let rig = CliRig::new(id, Fake::new(error), true);
+                    rig.every(interval);
+                    assert_eq!(rig.asked(Trigger::Scheduled).await, 1);
+                    let due = due.map(|due| NOW + due.max(REST));
+                    assert_eq!(rig.phase().1, due, "{case} {error:?}");
+                    // The same when it was about to ask once more.
+                    let rig = CliRig::new(id, Fake::new(LATE), true);
+                    rig.every(interval);
+                    assert_eq!(rig.asked(Trigger::Scheduled).await, 1);
+                    rig.cli.set(error);
+                    rig.at(70 * SECOND);
+                    assert_eq!(rig.asked(Trigger::Manual).await, 1);
+                    let due = due.map(|due| due + 70 * SECOND);
+                    assert_eq!(rig.phase().1, due, "{case} {error:?}");
+                }
+            }
+        }
+    }
+
+    /// The user comes first, or at the same moment, or changes something before it.
+    #[tokio::test]
+    async fn whatever_else_happens_before_it_asks_once_more() {
+        for (id, interval) in
+            (ServiceId::ALL.into_iter()).flat_map(|id| INTERVALS.map(|interval| (id, interval)))
+        {
+            let case = format!("{id:?} {interval}");
+            let rig = || async move {
+                let rig = CliRig::new(id, Fake::new(LATE), true);
+                rig.every(interval);
+                assert_eq!(rig.asked(Trigger::Scheduled).await, 1);
+                rig
+            };
+            for (at, then, due) in [
+                (REST, weekly(3.0, NOW), REST + interval),
+                (70 * SECOND, weekly(3.0, NOW), 70 * SECOND + interval),
+                (70 * SECOND, LATE, 70 * SECOND + interval.max(FIVE)),
+                (70 * SECOND, FAILED, 70 * SECOND + interval.max(FIVE)),
+            ] {
+                let rig = rig().await;
+                rig.at(REST - 1);
+                assert_eq!(rig.asked(Trigger::Manual).await, 0, "{case}");
+                rig.cli.set(then);
+                rig.at(at);
+                assert_eq!(rig.asked(Trigger::Manual).await, 1, "{case}");
+                rig.asks_itself_at(due, &case).await;
+            }
+            // Both at once, whoever is first: one run, and it was not the first failure.
+            for order in [
+                [Trigger::Manual, Trigger::Scheduled],
+                [Trigger::Scheduled, Trigger::Manual],
+            ] {
+                let rig = rig().await;
+                rig.at(QUICK);
+                let before = rig.cli.calls();
+                let both = order.map(|trigger| {
+                    let aggregator = rig.aggregator.clone();
+                    tokio::spawn(async move { aggregator.query_all(trigger).await })
+                });
+                for request in both {
+                    request.await.unwrap();
+                }
+                assert_eq!(rig.cli.calls() - before, 1, "{case} {order:?}");
+                rig.asks_itself_at(QUICK + interval.max(FIVE), &case).await;
+            }
+            // Off and on, connected again, and another interval: it stays at 90 seconds. When those
+            // have passed, it asks at once.
+            type Changes = [(&'static str, fn(&CliRig)); 5];
+            let changes: Changes = [
+                ("off and on", |rig| rig.auto(false)),
+                ("again", |rig| {
+                    rig.connect(false);
+                    rig.connect(true);
+                    rig.connected.take();
+                }),
+                ("shorter", |rig| rig.every(QUICK)),
+                ("longer", |rig| rig.every(10 * MINUTE)),
+                ("the other source and back", |rig| {
+                    if rig.id == ServiceId::Claude {
+                        rig.source(ClaudeSource::Statusline);
+                        rig.source(ClaudeSource::Cli);
+                    }
+                }),
+            ];
+            for (what, change) in changes {
+                let case = format!("{case}: {what}");
+                for (at, due) in [(30 * SECOND, QUICK), (80 * SECOND, QUICK)] {
+                    let rig = rig().await;
+                    rig.at(at);
+                    change(&rig);
+                    rig.auto(true);
+                    rig.asks_itself_at(due, &case).await;
+                    let next = QUICK + rig.policy.get().interval_ms[id as usize].max(FIVE);
+                    assert_eq!(rig.phase().1, Some(NOW + next), "{case}");
+                }
+                let rig = rig().await;
+                rig.at(30 * SECOND);
+                change(&rig);
+                rig.auto(false);
+                rig.at(100 * SECOND);
+                assert_eq!(rig.asked(Trigger::Scheduled).await, 0, "{case}");
+                rig.auto(true);
+                assert_eq!(rig.asked(Trigger::Scheduled).await, 1, "{case}");
+                assert_eq!(rig.asked(Trigger::Scheduled).await, 0, "{case}");
+            }
+            // It is taken back while it asks once more. That is no failure, and it still has that one.
+            let rig = rig().await;
+            rig.at(QUICK);
+            while let Ok(permit) = rig.cli.gate.try_acquire() {
+                permit.forget();
+            }
+            let aggregator = rig.aggregator.clone();
+            let asks = tokio::spawn(async move { aggregator.query_all(Trigger::Scheduled).await });
+            settle().await;
+            rig.connect(false);
+            asks.await.unwrap();
+            rig.cli.gate.add_permits(1000);
+            rig.connect(true);
+            rig.connected.take();
+            rig.auto(true);
+            rig.asks_itself_at(QUICK + REST, &case).await;
+        }
+        // The other services have no part in it.
+        for id in ServiceId::ALL {
+            let rig = CliRig::new(id, Fake::new(LATE), true);
+            rig.others.set(FAILED);
+            rig.change(|policy| policy.enabled = [true; 3]);
+            assert_eq!(rig.asked(Trigger::Scheduled).await, 1);
+            for (at, first, second) in [(0, QUICK, FIVE), (QUICK, QUICK + FIVE, FIVE)] {
+                rig.at(at);
+                rig.asked(Trigger::Scheduled).await;
+                for (other, view) in rig.aggregator.snapshot().services {
+                    let due = if other == id { first } else { second };
+                    assert_eq!(view.sync.retry_at_ms, Some(NOW + due), "{id:?} {other:?}");
+                }
+            }
+        }
+    }
+
+    /// What a CLI does next. It goes on until it has an answer, also if nobody wants that any more.
+    enum Turn {
+        /// Its end begins.
+        Ends,
+        /// There is an unexpected program.
+        Warns,
+        /// Nothing. Once this is taken, the one before it is done.
+        Waits,
+        /// Nothing is left of it, and this has come of it.
+        Is(FakeResult),
+    }
+
+    /// A CLI that takes long, while the others answer at once.
+    struct LongRig {
+        rig: CliRig,
+        turns: std::sync::mpsc::SyncSender<Turn>,
+        starts: Arc<AtomicUsize>,
+        /// How often the screens were told that something has begun or ended.
+        told: Arc<AtomicUsize>,
+        /// What the app has sent of it to the screens, once `sends` was called.
+        sent: Arc<Mutex<Vec<SyncPhase>>>,
+        app: Arc<OnceLock<Weak<UsageAggregator>>>,
+    }
+
+    impl LongRig {
+        fn new(id: ServiceId, auto: bool) -> Self {
+            let (turns, taken) = std::sync::mpsc::sync_channel(0);
+            let (starts, taken) = (Arc::new(AtomicUsize::new(0)), Mutex::new(taken));
+            let count = starts.clone();
+            let staged = Provider::Staged(Arc::new(move |run, _| {
+                if !run.start() {
+                    return Err(FetchError::Disabled);
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+                let taken = taken.lock().unwrap();
+                loop {
+                    match taken.recv().unwrap() {
+                        Turn::Ends => run.ending().begins(),
+                        Turn::Warns => run.warn(),
+                        Turn::Waits => {}
+                        Turn::Is(result) => return result,
+                    }
+                }
+            }));
+            let rig = CliRig::with(id, Fake::new(LATE), staged, auto);
+            rig.change(|policy| policy.enabled = [true; 3]);
+            let told = Arc::new(AtomicUsize::new(0));
+            let (sent, app) = (Arc::default(), Arc::<OnceLock<Weak<_>>>::default());
+            let (listener, screens, sender) = (told.clone(), Arc::clone(&sent), app.clone());
+            rig.aggregator.on_change(move || {
+                listener.fetch_add(1, Ordering::SeqCst);
+                if let Some(aggregator) = sender.get().and_then(Weak::upgrade) {
+                    Self::send(&aggregator, id, &screens);
+                }
+            });
+            Self {
+                rig,
+                turns,
+                starts,
+                told,
+                sent,
+                app,
+            }
+        }
+        /// From now on, the screens get it whenever they are told.
+        fn sends(&self) {
+            let app = Arc::downgrade(&self.rig.aggregator);
+            self.app.set(app).unwrap();
+        }
+        /// Always the state of that moment, and never two at once.
+        fn send(aggregator: &UsageAggregator, id: ServiceId, sent: &Mutex<Vec<SyncPhase>>) {
+            let mut sent = sent.lock().unwrap();
+            sent.push(aggregator.snapshot().services[&id].sync.phase);
+        }
+        fn starts(&self) -> usize {
+            self.starts.load(Ordering::SeqCst)
+        }
+        /// Does these, and comes back when they are done.
+        async fn turn(&self, turns: Vec<Turn>) {
+            let sender = self.turns.clone();
+            let is_over = matches!(turns.last(), Some(Turn::Is(_)));
+            tokio::task::spawn_blocking(move || {
+                turns
+                    .into_iter()
+                    .for_each(|turn| sender.send(turn).unwrap());
+                if !is_over {
+                    sender.send(Turn::Waits).unwrap();
+                }
+            })
+            .await
+            .unwrap();
+            if is_over {
+                all_gone().await;
+                settle().await;
+            }
+        }
+        /// Its run is over when this comes back, and nothing else has gone on here meanwhile.
+        fn ends_at_once(&self) {
+            self.turns.send(Turn::Is(weekly(3.0, NOW))).unwrap();
+            let until = Instant::now() + Duration::from_secs(20);
+            while self.rig.aggregator.ends_by(self.rig.id).is_some() {
+                assert!(Instant::now() < until);
+                std::thread::yield_now();
+            }
+        }
+        /// The others do not answer until they get permits.
+        fn hold_the_others(&self) {
+            while let Ok(permit) = self.rig.others.gate.try_acquire() {
+                permit.forget();
+            }
+        }
+        /// What the page does for the user. Finished as soon as the page has its answer.
+        async fn press(&self, ids: [bool; 3]) -> tokio::task::JoinHandle<()> {
+            let aggregator = self.rig.aggregator.clone();
+            let permits = aggregator.permits(Trigger::Manual, ids);
+            let is_asked = permits.iter().any(|permit| permit.id() == self.rig.id);
+            let starts = self.starts() + usize::from(is_asked);
+            let asks = tokio::spawn(async move {
+                let runs = aggregator.clone();
+                let ask = |permits| async move { runs.run(permits).await };
+                aggregator.ask_or_late(permits, ask).await;
+            });
+            while self.starts() < starts {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            settle().await;
+            asks
+        }
+        /// What the app does every second, at this moment. True if the screens show something new.
+        async fn look(&self, ms: i64, shown: &mut Shown) -> bool {
+            self.rig.at(ms);
+            self.rig.aggregator.look_at_runs();
+            let now = self.rig.aggregator.shown();
+            let is_new = std::mem::replace(shown, now) != now;
+            self.rig.aggregator.tell_late();
+            settle().await;
+            is_new
+        }
+        fn only(&self) -> [bool; 3] {
+            ServiceId::ALL.map(|id| id == self.rig.id)
+        }
+        /// It is shown as late, and that nobody knows when it goes on.
+        fn assert_late(&self, code: &str, case: &str) {
+            let view = self.rig.view();
+            assert_eq!(view.status, ServiceStatus::Error, "{case}");
+            assert_eq!(view.error_code, Some(code), "{case}");
+            let sync = view.sync;
+            assert_eq!(sync.phase, SyncPhase::CleanupDelayed, "{case}");
+            let times = (sync.completed_at_ms, sync.manual_at_ms, sync.retry_at_ms);
+            assert_eq!(times, (None, None, None), "{case}");
+        }
+    }
+
+    /// Three seconds after its end has begun, or after its time was over. Until nothing is left of it,
+    /// however long that takes, it does not run again, and nobody waits for it.
+    #[tokio::test]
+    async fn what_does_not_end_is_told_and_keeps_only_itself_from_running() {
+        for id in ServiceId::ALL {
+            for ends in [true, false] {
+                let case = format!("{id:?}, its end has begun: {ends}");
+                let long = LongRig::new(id, true);
+                let rig = &long.rig;
+                let mut shown = rig.aggregator.shown();
+                let asks = long.press([true; 3]).await;
+                assert_eq!(rig.others.calls(), 2, "{case}");
+                let late = if ends {
+                    rig.at(SECOND);
+                    long.turn(vec![Turn::Ends]).await;
+                    // Whoever says so later changes nothing.
+                    rig.at(2 * SECOND);
+                    long.turn(vec![Turn::Ends]).await;
+                    4 * SECOND
+                } else {
+                    33 * SECOND
+                };
+                long.look(late - 1, &mut shown).await;
+                assert_eq!(rig.phase(), (SyncPhase::Running, None), "{case}");
+                assert!(!asks.is_finished(), "{case}");
+                assert!(long.look(late, &mut shown).await, "{case}");
+                assert!(!long.look(late, &mut shown).await, "{case}: told once");
+                long.assert_late("cleanupDelayed", &case);
+                assert!(asks.is_finished(), "{case}");
+                // Of all of them, one of the others can be asked next.
+                let next = Some(SyncChoice::WaitUntil(NOW + REST));
+                assert_eq!(rig.aggregator.sync_choice(), next, "{case}");
+                for at in [REST, FIVE, 2 * FIVE, 60 * MINUTE] {
+                    long.look(at, &mut shown).await;
+                    let before = rig.others.calls();
+                    for trigger in [
+                        Trigger::Scheduled,
+                        Trigger::SettingsChange,
+                        Trigger::Poll,
+                        Trigger::Manual,
+                    ] {
+                        rig.asked(trigger).await;
+                    }
+                    assert_eq!(rig.others.calls() - before, 2, "{case} {at}");
+                    assert_eq!(long.starts(), 1, "{case} {at}");
+                    long.assert_late("cleanupDelayed", &case);
+                    // Another request does not wait for this one either.
+                    assert!(long.press([true; 3]).await.is_finished(), "{case} {at}");
+                }
+                // Hidden, there is nothing about it to be known.
+                for shows in [ServiceId::ALL.map(|other| other != id), [false; 3]] {
+                    rig.change(|policy| {
+                        policy.enabled = long.only();
+                        policy.shown = shows;
+                    });
+                    let snapshot = rig.aggregator.snapshot();
+                    assert!(snapshot.services.is_empty(), "{case}");
+                    assert_eq!(snapshot.hidden_sync, None, "{case}");
+                    assert_eq!(rig.aggregator.sync_choice(), None, "{case}");
+                }
+                rig.change(|policy| {
+                    policy.enabled = [true; 3];
+                    policy.shown = [true; 3];
+                });
+                let end = 61 * MINUTE;
+                rig.at(end);
+                long.turn(vec![Turn::Is(weekly(3.0, NOW + end))]).await;
+                // All of it had ended in time, only nobody knew.
+                let view = rig.view();
+                assert_eq!(view.weekly.map(|w| w.used_percent), Some(3.0), "{case}");
+                assert_eq!(view.sync.phase, SyncPhase::Updated, "{case}");
+                assert_eq!(view.sync.manual_at_ms, Some(NOW + end + REST), "{case}");
+                assert_eq!(view.sync.retry_at_ms, Some(NOW + end + FIVE), "{case}");
+                rig.at(end + REST - 1);
+                long.press(long.only()).await;
+                assert_eq!(long.starts(), 1, "{case}");
+                rig.at(end + REST);
+                long.press(long.only()).await;
+                assert_eq!(long.starts(), 2, "{case}");
+                long.turn(vec![Turn::Is(LATE)]).await;
+            }
+        }
+    }
+
+    impl LongRig {
+        /// The same with a log. Its writer sees a clock that is ahead of all this.
+        fn noted(mut self, log: &Log) -> Self {
+            Arc::get_mut(&mut self.rig.aggregator).unwrap().log = log.clone();
+            self
+        }
+    }
+
+    /// Only errors, each once with its own times: when it takes too long to end, and when it has ended
+    /// with an error. Nothing any more of a connection that the user has ended.
+    #[tokio::test]
+    async fn what_goes_wrong_is_noted_once_and_nothing_else() {
+        let error = |result: &str, phase: &str, ms: [i64; 3], cpu: i64| {
+            json!([result, phase, ms.iter().sum::<i64>(), ms, cpu])
+        };
+        // It takes too long two seconds after its start and three more, and is over after ten.
+        let late = error("cleanupDelayed", "cleanup", [0, 2000, 3000], 0);
+        let over = |result| error(result, "cleanup", [0, 2000, 8000], 50);
+        let stranger: FakeResult = Err(FetchError::UnexpectedChild);
+        type Turns = fn() -> Vec<Turn>;
+        let (none, warns): (Turns, Turns) = (Vec::new, || vec![Turn::Warns]);
+        for id in ServiceId::ALL {
+            for (n, (is_slow, is_ended, turns, result, expected)) in [
+                (false, None, none, weekly(3.0, NOW), vec![]),
+                (true, None, none, weekly(3.0, NOW), vec![late.clone()]),
+                (true, None, none, LATE, vec![late.clone(), over("timeout")]),
+                (
+                    true,
+                    None,
+                    none,
+                    FAILED,
+                    vec![late.clone(), over("unavailable")],
+                ),
+                (false, None, none, LIMITED, vec![over("limited")]),
+                (
+                    true,
+                    None,
+                    warns,
+                    stranger,
+                    vec![
+                        late.clone(),
+                        error("unexpectedChild", "response", [0, 2000, 8000], 50),
+                    ],
+                ),
+                (false, None, none, stranger, vec![over("unexpectedChild")]),
+                (
+                    true,
+                    None,
+                    none,
+                    Err(FetchError::Disabled),
+                    vec![late.clone()],
+                ),
+                // Disconnected and connected again, before or after it was late.
+                (true, Some(false), none, LATE, vec![]),
+                (true, Some(true), none, LATE, vec![late.clone()]),
+                (true, Some(true), none, stranger, vec![late.clone()]),
+                (true, Some(true), warns, stranger, vec![late.clone()]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for hidden in [false, true] {
+                    let case = format!("{id:?} {n} {hidden}");
+                    let long = LongRig::new(id, false);
+                    let count = long.rig.count.clone();
+                    // The PC does nothing for 15 seconds, and all it can after that.
+                    let probe = move || {
+                        let now = count.load(Ordering::SeqCst) as u64;
+                        Some(sample(now.min(15_000), now, 0, 8))
+                    };
+                    let name = format!("noted-{}-{n}-{hidden}", id as u8);
+                    let sheet = Sheet::new(&name, Arc::new(|| NOW + FIVE), Box::new(probe));
+                    let long = long.noted(&sheet.log);
+                    let rig = &long.rig;
+                    rig.change(|policy| policy.shown = [!hidden; 3]);
+                    let mut shown = rig.aggregator.shown();
+                    rig.at(10 * SECOND);
+                    long.press([true; 3]).await;
+                    rig.at(12 * SECOND);
+                    long.turn(turns()).await;
+                    long.turn(vec![Turn::Ends]).await;
+                    let again = || {
+                        for on in [false, true] {
+                            rig.change(|policy| policy.enabled[id as usize] = on);
+                        }
+                    };
+                    if is_ended == Some(false) {
+                        again();
+                    }
+                    long.look(15 * SECOND - 1, &mut shown).await;
+                    for _ in 0..3 {
+                        if is_slow {
+                            long.look(15 * SECOND, &mut shown).await;
+                        }
+                    }
+                    if is_ended == Some(true) {
+                        again();
+                    }
+                    rig.at(20 * SECOND);
+                    long.turn(vec![Turn::Is(result)]).await;
+                    // Nothing that is only skipped, and no look at a file.
+                    for trigger in [Trigger::Manual, Trigger::Scheduled, Trigger::Poll] {
+                        rig.asked(trigger).await;
+                    }
+                    drop(long);
+                    let lines = sheet.close();
+                    let seen = lines.iter().map(|line| {
+                        assert_eq!(line["service"], id.kind().key(), "{case}");
+                        assert_eq!(line["trigger"], "manual", "{case}");
+                        let ms = [&line["startMs"], &line["responseMs"], &line["cleanupMs"]];
+                        let cpu = &line["cpuPercent"];
+                        json!([line["result"], line["phase"], line["totalMs"], ms, cpu])
+                    });
+                    assert_eq!(seen.collect::<Vec<_>>(), expected, "{case}");
+                }
+            }
+        }
+    }
+
+    /// Two at the same time, each with its own beginning, and why each was asked.
+    #[tokio::test]
+    async fn each_error_is_noted_for_its_own_request() {
+        for (first, second) in [
+            (ServiceId::Codex, ServiceId::Antigravity),
+            (ServiceId::Antigravity, ServiceId::Codex),
+        ] {
+            let long = LongRig::new(first, false);
+            let count = long.rig.count.clone();
+            let probe = move || {
+                let now = count.load(Ordering::SeqCst) as u64;
+                Some(sample(now.min(15_000), now, 0, 8))
+            };
+            let name = format!("own-{}", first as u8);
+            let sheet = Sheet::new(&name, Arc::new(|| NOW + FIVE), Box::new(probe));
+            let long = long.noted(&sheet.log);
+            let rig = &long.rig;
+            rig.change(|policy| policy.enabled[0] = false);
+            rig.others.set(FAILED);
+            long.hold_the_others();
+            rig.at(10 * SECOND);
+            let ids = ServiceId::ALL.map(|id| id == first);
+            long.press(ids).await;
+            rig.at(14 * SECOND);
+            let permits = rig
+                .aggregator
+                .permits(Trigger::Connected, ids.map(|is| !is));
+            assert_eq!(permits.len(), 1);
+            let aggregator = rig.aggregator.clone();
+            let asks = tokio::spawn(async move { aggregator.run(permits).await });
+            settle().await;
+            rig.at(18 * SECOND);
+            rig.others.gate.add_permits(1000);
+            asks.await.unwrap();
+            rig.at(20 * SECOND);
+            long.turn(vec![Turn::Is(LATE)]).await;
+            // By itself, after ninety seconds and in the end after five minutes.
+            rig.auto(true);
+            drop(long);
+            let lines = sheet.close();
+            let seen: Vec<_> = (lines.iter())
+                .map(|line| {
+                    json!([
+                        line["service"],
+                        line["trigger"],
+                        line["totalMs"],
+                        line["cpuPercent"]
+                    ])
+                })
+                .collect();
+            let expected = [
+                json!([second.kind().key(), "connected", 4000, 75]),
+                json!([first.kind().key(), "manual", 10_000, 50]),
+            ];
+            assert_eq!(seen, expected);
+        }
+        // Whatever makes it due, it is asked by the schedule.
+        for id in ServiceId::ALL {
+            for trigger in [Trigger::Scheduled, Trigger::SettingsChange] {
+                let mut rig = CliRig::new(id, Fake::new(LATE), true);
+                let name = format!("due-{}-{trigger:?}", id as u8);
+                let sheet = Sheet::new(&name, Arc::new(|| NOW + FIVE), Box::new(|| None));
+                Arc::get_mut(&mut rig.aggregator).unwrap().log = sheet.log.clone();
+                assert_eq!(rig.asked(trigger).await, 1);
+                drop(rig);
+                let lines = sheet.close();
+                assert_eq!(lines.len(), 1);
+                assert_eq!(lines[0]["trigger"], "scheduled");
+                assert!(lines[0]["cpuPercent"].is_null());
+            }
+        }
+    }
+
+    /// Whether the log works, is slow, is full and stuck, or has no place at all: everything else is
+    /// the same, and waits for nothing.
+    #[tokio::test]
+    async fn the_log_has_no_part_in_anything_else() {
+        for id in ServiceId::ALL {
+            let mut traces = Vec::new();
+            for kind in ["none", "works", "slow", "stuck", "no place", "no share"] {
+                let name = format!(
+                    "part-{}-{}",
+                    id as u8,
+                    &kind[kind.len() - 5.min(kind.len())..]
+                );
+                let (mut sheet, mut gate) = (None, None);
+                let ahead = Arc::new(|| NOW + 60 * MINUTE);
+                match kind {
+                    "none" => {}
+                    "stuck" => {
+                        let (stuck, waits) = stuck(&name);
+                        (sheet, gate) = (Some(stuck), Some(waits));
+                    }
+                    "slow" => {
+                        let probe = || {
+                            std::thread::sleep(Duration::from_millis(30));
+                            Some(sample(0, 1, 0, 8))
+                        };
+                        sheet = Some(Sheet::new(&name, ahead, Box::new(probe)));
+                    }
+                    _ => {
+                        let share = (kind != "no share").then_some(sample(0, 1, 0, 8));
+                        sheet = Some(Sheet::new(&name, ahead, Box::new(move || share)));
+                    }
+                }
+                let log = sheet.as_ref().map(|sheet| sheet.log.clone());
+                if kind == "no place" {
+                    let folder = &sheet.as_ref().unwrap().folder;
+                    std::fs::remove_dir_all(folder).unwrap();
+                }
+                let long = LongRig::new(id, true).noted(&log.clone().unwrap_or_default());
+                drop(log);
+                let rig = &long.rig;
+                let (mut shown, mut trace) = (rig.aggregator.shown(), Vec::new());
+                let begun = Instant::now();
+                let mut now = 0;
+                for result in [LATE, FAILED, LATE, weekly(3.0, NOW), LATE] {
+                    let asks = long.press([true; 3]).await;
+                    trace.push(format!("{:?} {}", rig.view(), long.starts()));
+                    long.look(now + SECOND, &mut shown).await;
+                    long.turn(vec![Turn::Ends]).await;
+                    let is_new = [3999, 4000, 4001].map(|ms| now + ms);
+                    for at in is_new {
+                        let is_new = long.look(at, &mut shown).await;
+                        trace.push(format!(
+                            "{at} {is_new} {} {:?}",
+                            asks.is_finished(),
+                            rig.view()
+                        ));
+                    }
+                    long.turn(vec![Turn::Is(result)]).await;
+                    now += 4001;
+                    trace.push(format!("{:?}", rig.view()));
+                    for (at, trigger) in [
+                        (now + REST - 1, Trigger::Manual),
+                        (now + QUICK - 1, Trigger::Scheduled),
+                    ] {
+                        rig.at(at);
+                        trace.push(format!(
+                            "{:?}",
+                            rig.aggregator.permits(trigger, long.only()).len()
+                        ));
+                    }
+                    now += REST;
+                    rig.at(now);
+                }
+                rig.every(10 * MINUTE);
+                rig.auto(false);
+                rig.connect(false);
+                rig.aggregator.quit();
+                trace.push(format!("{:?} {}", rig.aggregator.snapshot(), long.starts()));
+                if kind != "slow" {
+                    assert!(begun.elapsed() < Duration::from_secs(10), "{kind}");
+                }
+                traces.push((kind, trace));
+                drop((long, gate));
+                let Some(sheet) = sheet else {
+                    continue;
+                };
+                let noted = sheet.close().len();
+                match kind {
+                    "stuck" => assert_eq!(noted, 33),
+                    "no place" => assert_eq!(noted, 0),
+                    // Each was late, and four have ended with an error.
+                    _ => assert_eq!(noted, 9, "{kind}"),
+                }
+            }
+            for (kind, trace) in &traces[1..] {
+                assert_eq!(trace, &traces[0].1, "{id:?} {kind}");
+            }
+        }
+    }
+
+    /// It is late first and has ended then. What came of it counts once, as if it had not been late.
+    #[tokio::test]
+    async fn being_late_is_no_failure_of_its_own() {
+        for id in ServiceId::ALL {
+            for (result, wait, code) in [
+                (weekly(3.0, NOW), Some(FIVE), None),
+                (LATE, Some(QUICK), Some("timeout")),
+                (FAILED, Some(FIVE), Some("unavailable")),
+                (LIMITED, Some(FIVE), Some("limited")),
+                (Err(FetchError::AuthRequired), None, Some("authRequired")),
+                (
+                    Err(FetchError::UnexpectedChild),
+                    None,
+                    Some("unexpectedChild"),
+                ),
+            ] {
+                let case = format!("{id:?} {result:?}");
+                let long = LongRig::new(id, true);
+                let rig = &long.rig;
+                rig.change(|policy| policy.enabled = long.only());
+                let mut shown = rig.aggregator.shown();
+                let aggregator = rig.aggregator.clone();
+                let asks =
+                    tokio::spawn(async move { aggregator.query_all(Trigger::Scheduled).await });
+                while long.starts() == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                long.turn(vec![Turn::Ends]).await;
+                assert!(long.look(3 * SECOND, &mut shown).await, "{case}");
+                let end = 10 * SECOND;
+                rig.at(end);
+                long.turn(vec![Turn::Is(result)]).await;
+                asks.await.unwrap();
+                let view = rig.view();
+                assert_eq!(view.error_code, code, "{case}");
+                let next = wait.map(|wait| NOW + end + wait);
+                assert_eq!(view.sync.retry_at_ms, next, "{case}");
+                assert_eq!(view.sync.completed_at_ms, Some(NOW + end), "{case}");
+                assert!(long.look(end, &mut shown).await, "{case}");
+            }
+        }
+    }
+
+    /// What was asked for an earlier connection, or taken back, says nothing about this one, except
+    /// that it is still there.
+    #[tokio::test]
+    async fn what_is_late_of_an_earlier_connection_changes_nothing_but_the_wait() {
+        for id in ServiceId::ALL {
+            for (warns, result) in [
+                (false, weekly(3.0, NOW)),
+                (true, Err(FetchError::UnexpectedChild)),
+                (false, LATE),
+            ] {
+                for late_first in [true, false] {
+                    let case = format!("{id:?} {result:?} {late_first}");
+                    let long = LongRig::new(id, false);
+                    let rig = &long.rig;
+                    let mut shown = rig.aggregator.shown();
+                    let asks = long.press(long.only()).await;
+                    long.turn(vec![Turn::Ends]).await;
+                    if late_first {
+                        long.look(3 * SECOND, &mut shown).await;
+                        long.assert_late("cleanupDelayed", &case);
+                    }
+                    rig.connect(false);
+                    settle().await;
+                    assert!(asks.is_finished(), "{case}");
+                    rig.connect(true);
+                    assert!(rig.connected.take().is_none(), "{case}");
+                    rig.auto(true);
+                    long.look(3 * SECOND, &mut shown).await;
+                    long.assert_late("cleanupDelayed", &case);
+                    if warns {
+                        long.turn(vec![Turn::Warns]).await;
+                        long.assert_late("cleanupDelayed", &case);
+                    }
+                    long.look(FIVE, &mut shown).await;
+                    assert!(!rig.aggregator.is_due(), "{case}");
+                    assert_eq!(long.starts(), 1, "{case}");
+                    long.turn(vec![Turn::Is(result)]).await;
+                    let view = rig.view();
+                    assert!(view.weekly.is_none(), "{case}");
+                    assert_eq!(view.error_code, None, "{case}");
+                    assert_eq!(view.sync.retry_at_ms, Some(NOW + FIVE + REST), "{case}");
+                }
+            }
+        }
+    }
+
+    /// That there is an unexpected program counts at once, and not only when nothing is left. It counts
+    /// once, so whoever turns it on again meanwhile has turned it on.
+    #[tokio::test]
+    async fn an_unexpected_program_stops_the_schedule_before_the_end() {
+        for id in ServiceId::ALL {
+            for (again, late) in [(false, false), (false, true), (true, false), (true, true)] {
+                let case = format!("{id:?}, on again: {again}, late: {late}");
+                let long = LongRig::new(id, true);
+                let rig = &long.rig;
+                rig.change(|policy| policy.enabled = long.only());
+                let mut shown = rig.aggregator.shown();
+                let asks = long.press(long.only()).await;
+                let told = long.told.load(Ordering::SeqCst);
+                long.turn(vec![Turn::Warns, Turn::Ends, Turn::Warns]).await;
+                let until = Instant::now() + Duration::from_secs(10);
+                while long.told.load(Ordering::SeqCst) == told {
+                    assert!(Instant::now() < until, "{case}");
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let i = id as usize;
+                let outcomes = rig.aggregator.apply(rig.policy.get())[i];
+                assert_eq!(outcomes, [Some(Outcome::TurnedOff), None], "{case}");
+                let view = rig.view();
+                assert_eq!(view.error_code, Some("unexpectedChild"), "{case}");
+                assert_eq!(view.sync.phase, SyncPhase::Running, "{case}");
+                if again {
+                    rig.auto(false);
+                    rig.auto(true);
+                }
+                if late {
+                    long.look(3 * SECOND, &mut shown).await;
+                    long.assert_late("unexpectedChild", &case);
+                    assert!(asks.is_finished(), "{case}");
+                }
+                let end = 10 * SECOND;
+                rig.at(end);
+                long.turn(vec![Turn::Is(Err(FetchError::UnexpectedChild))])
+                    .await;
+                let outcomes = rig.aggregator.apply(rig.policy.get())[i];
+                assert_eq!(outcomes, [None, None], "{case}: told once");
+                let view = rig.view();
+                assert_eq!(view.error_code, Some("unexpectedChild"), "{case}");
+                let next = again.then_some(NOW + end + FIVE);
+                assert_eq!(view.sync.retry_at_ms, next, "{case}");
+            }
+        }
+    }
+
+    /// The page gets its answer once: when all it has asked for is done, or as soon as one of these is
+    /// late. What others have asked for has no part in that.
+    #[tokio::test]
+    async fn the_page_waits_for_its_own_request_until_that_is_late() {
+        for id in ServiceId::ALL {
+            // One has its answer, one is late and one goes on.
+            let long = LongRig::new(id, false);
+            let rig = &long.rig;
+            let mut shown = rig.aggregator.shown();
+            while let Ok(permit) = rig.others.gate.try_acquire() {
+                permit.forget();
+            }
+            let asks = long.press([true; 3]).await;
+            rig.others.gate.add_permits(1);
+            settle().await;
+            long.turn(vec![Turn::Ends]).await;
+            long.look(3 * SECOND - 1, &mut shown).await;
+            assert!(!asks.is_finished(), "{id:?}");
+            long.look(3 * SECOND, &mut shown).await;
+            assert!(asks.is_finished(), "{id:?}");
+            let snapshot = rig.aggregator.snapshot();
+            let mut phases: Vec<_> = (snapshot.services.values())
+                .map(|view| format!("{:?}", view.sync.phase))
+                .collect();
+            phases.sort();
+            assert_eq!(phases, ["CleanupDelayed", "Running", "Updated"], "{id:?}");
+            // Both still come to their end, and each is told.
+            let told = long.told.load(Ordering::SeqCst);
+            rig.others.gate.add_permits(1000);
+            settle().await;
+            assert_eq!(long.told.load(Ordering::SeqCst), told + 1, "{id:?}");
+            long.turn(vec![Turn::Is(weekly(3.0, NOW))]).await;
+            assert_eq!(long.told.load(Ordering::SeqCst), told + 2, "{id:?}");
+            assert_eq!(rig.view().sync.phase, SyncPhase::Updated, "{id:?}");
+
+            // Something is late that this one has not asked for.
+            let long = LongRig::new(id, false);
+            let rig = &long.rig;
+            let first = long.press(long.only()).await;
+            while let Ok(permit) = rig.others.gate.try_acquire() {
+                permit.forget();
+            }
+            let second = long.press([true; 3]).await;
+            long.look(33 * SECOND - 1, &mut shown).await;
+            long.look(33 * SECOND, &mut shown).await;
+            assert!(first.is_finished(), "{id:?}");
+            // The others were asked at the same moment and are late as well.
+            assert!(second.is_finished(), "{id:?}");
+            rig.others.gate.add_permits(1000);
+            long.turn(vec![Turn::Is(LATE)]).await;
+
+            let long = LongRig::new(id, false);
+            let rig = &long.rig;
+            let first = long.press(long.only()).await;
+            long.turn(vec![Turn::Ends]).await;
+            while let Ok(permit) = rig.others.gate.try_acquire() {
+                permit.forget();
+            }
+            let second = long.press([true; 3]).await;
+            long.look(3 * SECOND, &mut shown).await;
+            assert!(first.is_finished() && !second.is_finished(), "{id:?}");
+            rig.others.gate.add_permits(1000);
+            settle().await;
+            assert!(second.is_finished(), "{id:?}");
+            // Nothing can be asked now, so there is nothing to wait for.
+            assert!(long.press([true; 3]).await.is_finished(), "{id:?}");
+            // It ends just when it would be late.
+            long.turn(vec![Turn::Is(weekly(3.0, NOW))]).await;
+            assert_eq!(rig.view().sync.phase, SyncPhase::Updated, "{id:?}");
+        }
+    }
+
+    /// The page gets its answer once it hears that one of its requests is late, also if that one
+    /// has ended by then, or before the page could listen for the first time. The others go on.
+    #[test]
+    fn the_page_hears_of_what_was_late_also_if_that_has_ended() {
+        let (told, heard, listens) = ("it is told", "it has heard it", "it listens");
+        let mut cases = Vec::new();
+        for id in ServiceId::ALL {
+            cases.extend([told, heard, listens].map(|before| (id, before)));
+        }
+        process::tests::side_by_side(3, cases, |(id, before)| async move {
+            let case = format!("{id:?} has ended before {before}");
+            let long = LongRig::new(id, false);
+            let (rig, aggregator) = (&long.rig, long.rig.aggregator.clone());
+            long.hold_the_others();
+            if before == listens {
+                let permits = aggregator.permits(Trigger::Manual, [true; 3]);
+                let runs = aggregator.clone();
+                // All of this happens before `ask_or_late` can wait for anything.
+                let ask = |permits| {
+                    let (over, is_over) = oneshot::channel();
+                    std::thread::spawn(move || {
+                        let runtime = tokio::runtime::Builder::new_current_thread();
+                        let runtime = { runtime }.enable_all().build().unwrap();
+                        runtime.block_on(runs.run(permits));
+                        let _ = over.send(());
+                    });
+                    while long.starts() == 0 || rig.others.calls() < 2 {
+                        std::thread::yield_now();
+                    }
+                    long.turns.send(Turn::Ends).unwrap();
+                    long.turns.send(Turn::Waits).unwrap();
+                    rig.at(3 * SECOND);
+                    aggregator.look_at_runs();
+                    long.ends_at_once();
+                    aggregator.tell_late();
+                    async move { drop(is_over.await) }
+                };
+                let asks = aggregator.ask_or_late(permits, ask);
+                let asks = tokio::time::timeout(Duration::from_secs(10), asks);
+                assert!(asks.await.is_ok(), "{case}");
+            } else {
+                let asks = long.press([true; 3]).await;
+                long.turn(vec![Turn::Ends]).await;
+                rig.at(3 * SECOND);
+                aggregator.look_at_runs();
+                long.assert_late("cleanupDelayed", &case);
+                settle().await;
+                assert!(!asks.is_finished(), "{case}: nobody was told");
+                if before == told {
+                    long.ends_at_once();
+                    settle().await;
+                    assert!(!asks.is_finished(), "{case}: nobody was told");
+                    aggregator.tell_late();
+                } else {
+                    aggregator.tell_late();
+                    long.ends_at_once();
+                }
+                settle().await;
+                assert!(asks.is_finished(), "{case}");
+            }
+            let until = Instant::now() + Duration::from_secs(20);
+            while !aggregator.is_done(id) {
+                assert!(Instant::now() < until, "{case}");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let phases = || {
+                let services = aggregator.snapshot().services;
+                ServiceId::ALL.map(|id| services[&id].sync.phase)
+            };
+            let wanted = |others| {
+                ServiceId::ALL.map(|other| match other == id {
+                    true => SyncPhase::Updated,
+                    false => others,
+                })
+            };
+            assert_eq!(phases(), wanted(SyncPhase::Running), "{case}");
+            rig.others.gate.add_permits(1000);
+            while phases() != wanted(SyncPhase::Updated) {
+                assert!(Instant::now() < until, "{case}: {:?}", phases());
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            // Each has run once, and rests from its end on.
+            assert_eq!((long.starts(), rig.others.calls()), (1, 2), "{case}");
+            for (at, asked) in [(3 * SECOND + REST - 1, 0), (3 * SECOND + REST, 1)] {
+                rig.at(at);
+                let permits = aggregator.permits(Trigger::Manual, long.only());
+                assert_eq!(permits.len(), asked, "{case}: {at}");
+            }
+        });
+    }
+
+    /// It still has to hear that nothing was late a moment ago when the next look finds something. So it
+    /// has its answer before the screens are told, and that answer says it already, or what is newer.
+    /// The screens get that it is late if it still is. Otherwise what has come of it is enough, and
+    /// nothing older comes after that.
+    #[tokio::test]
+    async fn the_answer_of_the_page_never_says_less_than_that_it_is_late() {
+        for id in ServiceId::ALL {
+            for then in ["is there", "has ended", "is noted"] {
+                let case = format!("{id:?} {then}");
+                let long = LongRig::new(id, false);
+                let (rig, aggregator) = (&long.rig, long.rig.aggregator.clone());
+                long.hold_the_others();
+                rig.at(60 * SECOND);
+                let answer: Arc<OnceLock<ServiceView>> = Arc::default();
+                let (page, seen) = (aggregator.clone(), answer.clone());
+                let permits = aggregator.permits(Trigger::Manual, [true; 3]);
+                tokio::spawn(async move {
+                    let runs = page.clone();
+                    let ask = |permits| async move { runs.run(permits).await };
+                    page.ask_or_late(permits, ask).await;
+                    let view = page.snapshot().services[&id].clone();
+                    seen.set(view).unwrap();
+                });
+                while long.starts() == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                rig.at(62 * SECOND);
+                long.turn(vec![Turn::Ends]).await;
+                let mut watch = ShownWatch::default();
+                rig.at(65 * SECOND - 1);
+                aggregator.look_at_runs();
+                watch.has_changed(aggregator.shown());
+                if then != "is noted" {
+                    // From here on the page has something to hear, and does not get to it.
+                    aggregator.tell_late();
+                }
+                let told = long.told.load(Ordering::SeqCst);
+                long.sends();
+                rig.at(65 * SECOND);
+                aggregator.look_at_runs();
+                match then {
+                    "is there" => {}
+                    "has ended" => long.ends_at_once(),
+                    _ => {
+                        long.ends_at_once();
+                        settle().await;
+                        assert_eq!(rig.view().sync.phase, SyncPhase::Updated, "{case}");
+                        aggregator.tell_late();
+                    }
+                }
+                if then != "is noted" {
+                    assert!(answer.get().is_none(), "{case}");
+                    long.assert_late("cleanupDelayed", &case);
+                }
+                settle().await;
+                let phase = answer.get().expect(&case).sync.phase;
+                match then {
+                    "is noted" => assert_eq!(phase, SyncPhase::Updated, "{case}"),
+                    _ => assert_eq!(phase, SyncPhase::CleanupDelayed, "{case}"),
+                }
+                let mut look = || {
+                    if watch.has_changed(aggregator.shown()) {
+                        LongRig::send(&aggregator, id, &long.sent);
+                    }
+                    let mut sent = long.sent.lock().unwrap().clone();
+                    sent.dedup();
+                    sent
+                };
+                let is_told = long.told.load(Ordering::SeqCst) > told;
+                assert_eq!(is_told, then != "is there", "{case}");
+                if then == "is there" {
+                    assert_eq!(look(), [SyncPhase::CleanupDelayed], "{case}");
+                } else {
+                    assert_eq!(look(), [SyncPhase::Updated], "{case}");
+                }
+                rig.others.gate.add_permits(1000);
+                if then == "is there" {
+                    long.assert_late("cleanupDelayed", &case);
+                    long.turn(vec![Turn::Is(weekly(3.0, NOW))]).await;
+                }
+                settle().await;
+                assert_eq!(rig.view().sync.phase, SyncPhase::Updated, "{case}");
+                // Also with the next looks, the newest one is the last one.
+                for second in 66..69 {
+                    rig.at(second * SECOND);
+                    aggregator.look_at_runs();
+                    match then {
+                        "is there" => {
+                            let both = [SyncPhase::CleanupDelayed, SyncPhase::Updated];
+                            assert_eq!(look(), both, "{case}");
+                        }
+                        _ => assert_eq!(look(), [SyncPhase::Updated], "{case}"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// What was late of another request, or of an earlier connection, is not the page's own.
+    #[tokio::test]
+    async fn the_page_does_not_hear_of_what_was_late_for_somebody_else() {
+        for id in ServiceId::ALL {
+            let long = LongRig::new(id, false);
+            let (rig, aggregator) = (&long.rig, &long.rig.aggregator);
+            long.hold_the_others();
+            let first = long.press(long.only()).await;
+            let second = long.press([true; 3]).await;
+            assert_eq!(rig.others.calls(), 2, "{id:?}");
+            long.turn(vec![Turn::Ends]).await;
+            rig.at(3 * SECOND);
+            aggregator.look_at_runs();
+            for on in [false, true] {
+                rig.change(|policy| policy.enabled[id as usize] = on);
+            }
+            // The user no longer wants it, so nobody waits for its answer.
+            settle().await;
+            assert!(first.is_finished() && !second.is_finished(), "{id:?}");
+            long.ends_at_once();
+            aggregator.tell_late();
+            settle().await;
+            assert!(!second.is_finished(), "{id:?}");
+            rig.others.gate.add_permits(2);
+            settle().await;
+            assert!(second.is_finished(), "{id:?}");
+
+            // The next one of the same service. The other one was late, and this one is not.
+            rig.at(3 * SECOND + REST);
+            let next = long.press(long.only()).await;
+            assert_eq!(long.starts(), 2, "{id:?}");
+            for _ in 0..2 {
+                aggregator.look_at_runs();
+                aggregator.tell_late();
+                settle().await;
+                assert!(!next.is_finished(), "{id:?}");
+            }
+            long.turn(vec![Turn::Is(weekly(4.0, NOW))]).await;
+            assert!(next.is_finished(), "{id:?}");
+            assert_eq!(rig.view().sync.phase, SyncPhase::Updated, "{id:?}");
+        }
+    }
+
+    /// Three programs for one request of the page. One has its answer first. One has ended, but its watcher
+    /// does not come back until that was found to be late and nobody has been told yet. The third one
+    /// is still there all the time.
+    #[test]
+    fn the_page_does_not_wait_for_the_slowest_program_after_a_late_one() {
+        /// Holds up the run on this PC at this moment until the sender is gone.
+        fn held(pc: &mut Pc, moment: process::tests::Moment) -> (Arc<AtomicBool>, Sender<()>) {
+            let (go_on, waits) = channel::<()>();
+            let (is_there, waits) = (Arc::new(AtomicBool::new(false)), Mutex::new(waits));
+            let there = is_there.clone();
+            pc.interfere(move |now| {
+                if now == moment {
+                    there.store(true, Ordering::SeqCst);
+                    let _ = waits.lock().unwrap().recv();
+                }
+            });
+            (is_there, go_on)
+        }
+        use std::sync::mpsc::{channel, Sender};
+        let cases = CliKind::ALL.to_vec();
+        process::tests::side_by_side(3, cases, |late| async move {
+            let kinds = [CliKind::Claude, CliKind::Codex, CliKind::Antigravity];
+            let mut pcs = kinds.map(|kind| {
+                let mut pc = Pc::answering(&format!("three-{}{}", late as u8, kind as u8), kind);
+                // On a busy PC, its own end can take longer than half a second.
+                pc.set_watch();
+                pc
+            });
+            let of = |kind| ServiceId::from(kind) as usize;
+            let slow = kinds.into_iter().rfind(|kind| *kind != late).unwrap();
+            let quick = kinds.into_iter().find(|kind| *kind != late).unwrap();
+            let (is_known, comes_back) = held(&mut pcs[of(late)], process::tests::Moment::Watched);
+            let (is_slow, answers) = held(&mut pcs[of(slow)], process::tests::Moment::Decided);
+            let (aggregator, count) = on_pcs(pcs.each_ref(), &ServiceId::ALL);
+            let view = |kind| aggregator.snapshot().services[&ServiceId::from(kind)].clone();
+            let phase = |kind| view(kind).sync.phase;
+            let until = async |what: &str, is_so: &dyn Fn() -> bool| {
+                let give_up = Instant::now() + Duration::from_secs(20);
+                while !is_so() {
+                    assert!(Instant::now() < give_up, "{late:?}: {what}");
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let permits = aggregator.permits(Trigger::Manual, [true; 3]);
+            assert_eq!(permits.len(), 3);
+            let (runs, page) = (aggregator.clone(), aggregator.clone());
+            let ask = |permits| async move { runs.run(permits).await };
+            let asks = tokio::spawn(async move { page.ask_or_late(permits, ask).await });
+            until("all are there", &|| {
+                let there = is_known.load(Ordering::SeqCst) && is_slow.load(Ordering::SeqCst);
+                there && phase(quick) == SyncPhase::Updated
+            })
+            .await;
+            count.store(3000, Ordering::SeqCst);
+            aggregator.look_at_runs();
+            assert_eq!(phase(late), SyncPhase::CleanupDelayed, "{late:?}");
+            assert_eq!(phase(slow), SyncPhase::Running, "{late:?}");
+            drop(comes_back);
+            until("it is over", &|| phase(late) == SyncPhase::Updated).await;
+            assert!(!asks.is_finished(), "{late:?}");
+            aggregator.tell_late();
+            until("the page has its answer", &|| asks.is_finished()).await;
+            assert_eq!(phase(slow), SyncPhase::Running, "{late:?}");
+            drop(answers);
+            until("the slow one is over", &|| {
+                phase(slow) == SyncPhase::Updated
+            })
+            .await;
+            for (at, asked) in [(3000 + REST - 1, 0), (3000 + REST, 1)] {
+                count.store(at, Ordering::SeqCst);
+                let only = ServiceId::ALL.map(|id| id == ServiceId::from(late));
+                let permits = aggregator.permits(Trigger::Manual, only);
+                assert_eq!(permits.len(), asked, "{late:?}: {at}");
+            }
+            for (kind, pc) in kinds.into_iter().zip(pcs) {
+                let view = view(kind);
+                assert!(
+                    view.weekly.is_some() || view.five_hour.is_some(),
+                    "{kind:?}"
+                );
+                assert_eq!(pc.starts(kind), 1, "{kind:?}");
+                pc.assert_nothing_is_running();
+            }
+        });
+    }
+
+    /// Whatever it has said, a program that says it has failed has no numbers. Why it was refused, or that
+    /// there was an unexpected program, is still the better reason.
+    #[test]
+    fn a_program_that_says_it_has_failed_has_no_numbers() {
+        let login = "codex account authentication required to read rate limits";
+        let mut cases = Vec::new();
+        for kind in CliKind::ALL {
+            for (what, exit, code) in [
+                ("answers", 0, None),
+                ("answers", 3, Some("unavailable")),
+                ("child", 3, Some("unexpectedChild")),
+            ] {
+                cases.push((kind, what, exit, code));
+            }
+        }
+        cases.push((CliKind::Codex, "refused", 0, Some("authRequired")));
+        cases.push((CliKind::Codex, "refused", 3, Some("authRequired")));
+        process::tests::side_by_side(4, cases, |(kind, what, exit, code)| async move {
+            let case = format!("{kind:?} {what}, exit {exit}");
+            let mut pc = Pc::answering(&format!("says-{}{what}{exit}", kind as u8), kind);
+            // On a busy PC, its own end can take longer than half a second.
+            pc.set_watch();
+            let beside = |name: &str| pc.exe(kind).with_file_name(name);
+            let mut script = std::fs::read_to_string(beside("script")).unwrap();
+            if what == "child" {
+                pc.install(&beside("helper.exe"));
+                std::fs::write(beside("child"), "").unwrap();
+                script = format!("start-wait helper.exe child\n{script}");
+            }
+            if what == "refused" {
+                let error = json!({ "id": 2, "error": { "code": -32600, "message": login } });
+                script = format!("{}say {error}\nuntil-closed\n", process::tests::HELLO);
+            }
+            std::fs::write(beside("script"), format!("{script}exit {exit}\n")).unwrap();
+            let id = ServiceId::from(kind);
+            let (aggregator, _) = on_pc(&pc, &[id]);
+            aggregator.query_all(Trigger::Scheduled).await;
+            let view = aggregator.snapshot().services[&id].clone();
+            assert_eq!(view.error_code, code, "{case}");
+            let has_numbers = view.weekly.is_some() || view.five_hour.is_some();
+            assert_eq!(has_numbers, code.is_none(), "{case}");
+            // It goes on after the interval or the first step, and not sooner.
+            let next = view.sync.retry_at_ms;
+            assert_eq!(next.is_some(), what == "answers", "{case}");
+            if let Some(next) = next {
+                let wait = next - view.sync.completed_at_ms.unwrap();
+                assert!((299_000..=301_000).contains(&wait), "{case}: {wait}");
+            }
+            assert_eq!(pc.starts(kind), 1, "{case}");
+            pc.assert_nothing_is_running();
+        });
+    }
+
+    /// The end of the app waits for nothing, and nothing begins any more.
+    #[tokio::test]
+    async fn the_end_of_the_app_waits_for_nothing() {
+        for id in ServiceId::ALL {
+            let long = LongRig::new(id, true);
+            let rig = &long.rig;
+            let mut shown = rig.aggregator.shown();
+            let asks = long.press([true; 3]).await;
+            long.turn(vec![Turn::Ends]).await;
+            long.look(3 * SECOND, &mut shown).await;
+            let begun = Instant::now();
+            rig.aggregator.quit();
+            assert!(begun.elapsed() < Duration::from_secs(1), "{id:?}");
+            settle().await;
+            assert!(asks.is_finished(), "{id:?}");
+            rig.at(60 * MINUTE);
+            assert_eq!(rig.others.calls(), 2, "{id:?}");
+            rig.change(|_| ());
+            assert!(!rig.aggregator.is_due(), "{id:?}");
+            for trigger in [Trigger::Manual, Trigger::Scheduled, Trigger::Connected] {
+                let permits = rig.aggregator.permits(trigger, [true; 3]);
+                assert!(permits.is_empty(), "{id:?} {trigger:?}");
+            }
+            long.turn(vec![Turn::Is(weekly(3.0, NOW))]).await;
+            assert_eq!((long.starts(), rig.others.calls()), (1, 2), "{id:?}");
+        }
+    }
+
+    /// The place of each CLI is that of this PC, with a counter that can be set.
+    fn on_pc(pc: &Pc, ids: &[ServiceId]) -> (Arc<UsageAggregator>, Arc<AtomicI64>) {
+        on_pcs([pc; 3], ids)
+    }
+
+    /// The same, but each CLI is on another PC.
+    fn on_pcs(pcs: [&Pc; 3], ids: &[ServiceId]) -> (Arc<UsageAggregator>, Arc<AtomicI64>) {
+        let cli = |kind| Provider::Cli(kind, pcs[ServiceId::from(kind) as usize].places());
+        let count = Arc::new(AtomicI64::new(0));
+        let counter = count.clone();
+        let aggregator = UsageAggregator::with_claude_cli(
+            [
+                Provider::NotConnected,
+                cli(CliKind::Codex),
+                cli(CliKind::Antigravity),
+            ],
+            cli(CliKind::Claude),
+            now_ms,
+            move || counter.load(Ordering::SeqCst),
+        );
+        aggregator.apply(Policy {
+            enabled: ServiceId::ALL.map(|id| ids.contains(&id)),
+            claude_source: ClaudeSource::Cli,
+            ..ALL_ON
+        });
+        (Arc::new(aggregator), count)
+    }
+
+    /// With real programs that fail at each stage: the times and the stage are those of that run, and
+    /// nothing that a program has said, or that is known about this PC, gets into the files or pages.
+    #[test]
+    fn a_real_error_is_noted_with_its_stage_and_without_what_was_said() {
+        use process::tests::Moment as At;
+        const MARKS: &str =
+            r"MARK-token-7f3 somebody@mark.invalid C:\Users\MARKED session_MARK 42.137";
+        let mut cases = Vec::new();
+        for kind in CliKind::ALL {
+            for what in [
+                "fine",
+                "no start",
+                "no answer",
+                "bad answer",
+                "exit",
+                "stranger",
+                "watcher",
+                "both",
+                "folder",
+                "slow start",
+                "slow answer",
+                "slow end",
+                "left",
+            ] {
+                if what != "left" || kind == CliKind::Antigravity {
+                    cases.push((kind, what));
+                }
+            }
+        }
+        process::tests::side_by_side(4, cases, |(kind, what)| async move {
+            let case = format!("{kind:?} {what}");
+            let short: String = what.split(' ').map(|word| &word[..2]).collect();
+            let name = format!("n{}{short}", kind as u8);
+            let mut pc = Pc::answering(&name, kind);
+            let set = pc.set_watch();
+            let begun = *set.lock().unwrap();
+            let beside = |name: &str| pc.exe(kind).with_file_name(name);
+            let good = std::fs::read_to_string(beside("script")).unwrap();
+            let hangs = "sleep 60000\n";
+            let is_mute = matches!(what, "no answer" | "both" | "slow answer" | "slow end");
+            let script = match what {
+                _ if is_mute => format!("tell {MARKS}\nsay {MARKS}\n{hangs}"),
+                "bad answer" => format!("tell {MARKS}\nsay {MARKS}\n"),
+                "exit" => format!("tell {MARKS}\n{good}exit 3\n"),
+                "stranger" => format!("start-wait helper.exe child\n{good}"),
+                "left" => format!("start agy.exe long\n{good}"),
+                _ => good,
+            };
+            // What is said there would be a bad answer before it is a late one.
+            let script = script.replace(&format!("say {MARKS}\nsleep"), "sleep");
+            std::fs::write(beside("script"), script).unwrap();
+            if what == "stranger" {
+                pc.install(&beside("helper.exe"));
+                std::fs::write(beside("child"), hangs).unwrap();
+            }
+            std::fs::write(beside("long"), hangs).unwrap();
+            if what == "folder" {
+                let work = pc.root().join(r"local\tokusa\cli-work");
+                std::fs::create_dir_all(&work).unwrap();
+                std::fs::write(work.join("MARK.txt"), MARKS).unwrap();
+            }
+            let count: Arc<OnceLock<Arc<AtomicI64>>> = Arc::default();
+            let (holds, is_held) = (
+                Arc::new(AtomicBool::new(what.starts_with("slow"))),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let (time, held, there) = (count.clone(), holds.clone(), is_held.clone());
+            pc.interfere(move |now| {
+                let at = |ms| time.get().unwrap().store(ms, Ordering::SeqCst);
+                let is_over = || *set.lock().unwrap() = begun + Duration::from_secs(31);
+                let waits = || {
+                    there.store(true, Ordering::SeqCst);
+                    while held.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                };
+                match now {
+                    At::Ready if what == "no start" => is_over(),
+                    At::Ready if what == "slow start" => waits(),
+                    At::Resuming => at(80),
+                    At::Resumed if what == "slow answer" => waits(),
+                    At::Resumed if is_mute => is_over(),
+                    At::RootEnded if what == "left" => {
+                        *set.lock().unwrap() = begun + Duration::from_millis(600);
+                    }
+                    At::Decided => at(30_000),
+                    At::Reaped => at(30_040),
+                    At::Watched if what == "slow end" => waits(),
+                    At::Watched if matches!(what, "watcher" | "both") => {
+                        std::panic::resume_unwind(Box::new("the watcher fails"))
+                    }
+                    _ => {}
+                }
+                if now == At::Resumed && what == "slow answer" {
+                    is_over();
+                }
+            });
+            let n = AtomicUsize::new(0);
+            let probe = move || {
+                let n = n.fetch_add(1, Ordering::SeqCst) as u64;
+                Some(sample(18 * n, 60 * n, 40 * n, 8))
+            };
+            let sheet = Sheet::new(&name, Arc::new(now_ms), Box::new(probe));
+            let id = ServiceId::from(kind);
+            let (aggregator, counter) = on_pc(&pc, &[id]);
+            count.set(counter.clone()).unwrap();
+            let aggregator = Arc::into_inner(aggregator)
+                .unwrap()
+                .with_log(sheet.log.clone());
+            let aggregator = Arc::new(aggregator);
+            let asks = {
+                let aggregator = aggregator.clone();
+                tokio::spawn(async move { aggregator.query_all(Trigger::Scheduled).await })
+            };
+            if what.starts_with("slow") {
+                let until = Instant::now() + Duration::from_secs(20);
+                while !is_held.load(Ordering::SeqCst) {
+                    assert!(Instant::now() < until, "{case}");
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                counter.store(34_000, Ordering::SeqCst);
+                aggregator.look_at_runs();
+                aggregator.look_at_runs();
+                holds.store(false, Ordering::SeqCst);
+            }
+            asks.await.unwrap();
+            let snapshot = aggregator.snapshot();
+            let code = snapshot.services[&id].error_code;
+            let page = serde_json::to_string(&snapshot).unwrap();
+            assert!(
+                !page.contains("MARK") && !page.contains("mark.invalid"),
+                "{page}"
+            );
+            drop(aggregator);
+            let folder = sheet.folder.clone();
+            let text = std::fs::read_to_string(folder.join("query-errors.jsonl"));
+            let text = text.unwrap_or_default();
+            assert!(!text.contains("MARK") && !text.contains("mark") && !text.contains("42.137"));
+            let lines = sheet.close();
+            let seen: Vec<_> = lines
+                .iter()
+                .map(|line| {
+                    assert_eq!(line["service"], kind.key(), "{case}");
+                    assert_eq!(line["trigger"], "scheduled", "{case}");
+                    assert_eq!(line["cpuPercent"], 82, "{case}");
+                    let ms = |key: &str| line[key].as_i64().unwrap();
+                    let ms = [ms("startMs"), ms("responseMs"), ms("cleanupMs")];
+                    (
+                        line["result"].as_str().unwrap(),
+                        line["phase"].as_str().unwrap(),
+                        ms,
+                    )
+                })
+                .collect();
+            let whole = [80, 29_920, 40];
+            let late = |phase, ms| ("cleanupDelayed", phase, ms);
+            let bad = code.unwrap_or_default();
+            let expected = match what {
+                "fine" => vec![],
+                "no start" => vec![("timeout", "start", [30_000, 0, 40])],
+                "no answer" => vec![("timeout", "response", whole)],
+                "bad answer" | "exit" => vec![(bad, "response", whole)],
+                "stranger" => vec![("unexpectedChild", "response", whole)],
+                "watcher" | "both" => vec![("unexpectedChild", "cleanup", whole)],
+                "folder" => vec![("environmentUnsupported", "start", [0; 3])],
+                "left" => vec![("unavailable", "cleanup", [80, 0, 29_960])],
+                "slow start" => vec![late("start", [34_000, 0, 0])],
+                "slow answer" => vec![
+                    late("response", [80, 33_920, 0]),
+                    ("timeout", "response", whole),
+                ],
+                _ => vec![
+                    late("cleanup", [80, 29_920, 4000]),
+                    ("timeout", "response", [80, 29_920, 4000]),
+                ],
+            };
+            assert_eq!(seen, expected, "{case}");
+            assert_eq!(
+                code,
+                expected
+                    .last()
+                    .map(|(code, ..)| *code)
+                    .filter(|_| what != "slow start"),
+                "{case}"
+            );
+            pc.assert_nothing_is_running();
+        });
+    }
+
+    /// The table of the specification: from the request to the last thing that shows that it went well,
+    /// with all that comes before the program runs. Nothing is added for any part of it.
+    #[test]
+    fn everything_together_may_take_less_than_thirty_seconds() {
+        let mut cases = Vec::new();
+        for kind in CliKind::ALL {
+            for (ms, fine) in [
+                (14_999, true),
+                (15_000, true),
+                (15_001, true),
+                (29_999, true),
+                (30_000, false),
+                (30_001, false),
+            ] {
+                cases.push((kind, ms, fine));
+            }
+        }
+        process::tests::side_by_side(
+            process::tests::A_FEW,
+            cases,
+            |(kind, ms, fine)| async move {
+                let case = format!("{kind:?} {ms}");
+                for all_before in [false, true] {
+                    let name = format!("time-{}-{ms}-{all_before}", kind as u8);
+                    let mut pc = Pc::answering(&name, kind);
+                    let set = pc.set_watch();
+                    let begun = *set.lock().unwrap();
+                    pc.interfere(move |now| {
+                        let at = match now {
+                            // The program has not even been made to run by then.
+                            process::tests::Moment::Making if all_before => ms,
+                            process::tests::Moment::Making => 5000,
+                            process::tests::Moment::Resumed => ms,
+                            _ => return,
+                        };
+                        *set.lock().unwrap() = begun + Duration::from_millis(at);
+                    });
+                    let (places, runs) = (pc.places(), Runs::default());
+                    let place = places.location(kind);
+                    let run = runs.begin(Arc::new(|| 0), Gate::new(), place);
+                    let result = Provider::Cli(kind, places).fetch(NOW, Some(run)).await;
+                    match fine {
+                        true => assert!(result.is_ok(), "{case}: {result:?}"),
+                        false => assert_eq!(result, Err(FetchError::Timeout), "{case}"),
+                    }
+                    let ran = usize::from(fine || !all_before);
+                    // It may have been ended before it could note that it has begun.
+                    assert!(pc.starts(kind) <= ran, "{case}");
+                    assert_eq!(runs.next().is_some(), ran == 1, "{case}");
+                    pc.assert_nothing_is_running();
+                }
+            },
+        );
+    }
+
+    /// The same without any made-up time: what takes 16 seconds was too late before.
+    #[test]
+    fn a_slow_answer_is_an_answer() {
+        process::tests::side_by_side(3, CliKind::ALL.to_vec(), |kind| async move {
+            let pc = Pc::answering(&format!("slow-answer-{}", kind as u8), kind);
+            let script = pc.exe(kind).with_file_name("script");
+            let answer = std::fs::read_to_string(&script).unwrap();
+            let slow = match kind {
+                CliKind::Codex => answer.replacen("say {\"id\":2", "sleep 16000\nsay {\"id\":2", 1),
+                _ => format!("sleep 16000\n{answer}"),
+            };
+            assert!(slow.contains("sleep"), "{kind:?}");
+            std::fs::write(&script, slow).unwrap();
+            let id = ServiceId::from(kind);
+            let (aggregator, _) = on_pc(&pc, &[id]);
+            let begun = Instant::now();
+            aggregator.query_all(Trigger::Scheduled).await;
+            assert!(begun.elapsed() >= Duration::from_secs(16), "{kind:?}");
+            let view = aggregator.snapshot().services[&id].clone();
+            assert_eq!(
+                (view.error_code, view.status),
+                (None, ServiceStatus::Ok),
+                "{kind:?}"
+            );
+            assert_eq!(pc.starts(kind), 1, "{kind:?}");
+            pc.assert_nothing_is_running();
+        });
+    }
+
+    /// The run looks 600 ms after the program itself has ended, when half a second is over. Whether
+    /// that was good depends on what has happened, not on when it looks.
+    #[test]
+    fn a_run_that_is_held_up_after_the_end_is_judged_by_what_has_happened() {
+        let mut cases = vec![("alone", CliKind::Claude, "", None, true)];
+        for (name, child, code, goes_on) in [
+            ("alone", None, None, true),
+            ("short", Some("start agy.exe child"), None, true),
+            ("long", Some("start agy.exe long"), Some("unavailable"), true),
+            (
+                "other",
+                Some("start helper.exe child"),
+                Some("unexpectedChild"),
+                false,
+            ),
+            (
+                // Its name is all that it has of it.
+                "false",
+                Some("start conhost.exe child"),
+                Some("unexpectedChild"),
+                false,
+            ),
+            (
+                // Allowed itself, but not what it starts.
+                "last",
+                Some("start agy.exe starts"),
+                Some("unexpectedChild"),
+                false,
+            ),
+            (
+                "many",
+                Some("start agy.exe child\nstart agy.exe child\nstart agy.exe child\nstart agy.exe child\nstart agy.exe child"),
+                Some("unexpectedChild"),
+                false,
+            ),
+        ] {
+            let kind = CliKind::Antigravity;
+            cases.push((name, kind, child.unwrap_or_default(), code, goes_on));
+        }
+        process::tests::side_by_side(4, cases, |(name, kind, child, code, goes_on)| async move {
+            for held_up in [600, 0] {
+                let case = format!("{name} {kind:?} {held_up}");
+                let mut pc = Pc::answering(&format!("held-{}-{name}-{held_up}", kind as u8), kind);
+                let beside = |name: &str| pc.exe(kind).with_file_name(name);
+                for other in ["helper.exe", "conhost.exe"] {
+                    pc.install(&beside(other));
+                }
+                let answer = std::fs::read_to_string(beside("script")).unwrap();
+                for (file, text) in [
+                    (
+                        "script",
+                        format!("{child}\n{answer}").trim_start().to_string(),
+                    ),
+                    ("child", "sleep 100\n".into()),
+                    ("long", "sleep 60000\n".into()),
+                    ("starts", "sleep 100\nstart helper.exe child\n".into()),
+                ] {
+                    std::fs::write(beside(file), text).unwrap();
+                }
+                // How long it takes to start the others depends on the PC. No time passes for the app
+                // meanwhile, except what it was held up for.
+                let set = (!child.is_empty() && name != "long").then(|| pc.set_watch());
+                pc.interfere(move |now| {
+                    if now == process::tests::Moment::RootEnded && held_up > 0 {
+                        let held_up = Duration::from_millis(held_up);
+                        std::thread::sleep(if set.is_some() { 4 * held_up } else { held_up });
+                        if let Some(set) = &set {
+                            *set.lock().unwrap() += held_up;
+                        }
+                    }
+                });
+                let id = ServiceId::from(kind);
+                let (aggregator, _) = on_pc(&pc, &[id]);
+                aggregator.query_all(Trigger::Scheduled).await;
+                let view = aggregator.snapshot().services[&id].clone();
+                assert_eq!(view.error_code, code, "{case}");
+                let has_numbers = view.weekly.is_some() || view.five_hour.is_some();
+                assert_eq!(has_numbers, code.is_none(), "{case}");
+                // The schedule goes on, after the interval or the first step, or not at all.
+                let sync = view.sync;
+                assert_eq!(sync.retry_at_ms.is_some(), goes_on, "{case}");
+                if let Some(next) = sync.retry_at_ms {
+                    let wait = next - sync.completed_at_ms.unwrap();
+                    assert!((299_000..=301_000).contains(&wait), "{case}: {wait}");
+                }
+                pc.assert_nothing_is_running();
+            }
+        });
+    }
+
+    /// Its answer was fine and it has ended by itself in time, but Windows does not say so, or the
+    /// watcher does not come back. That is shown after three seconds. In the end the numbers count,
+    /// unless the watcher has failed or somebody has taken it back.
+    #[test]
+    fn what_ended_in_time_counts_also_if_that_is_known_late() {
+        /// Nothing stays stuck, also if something here is wrong.
+        struct Frees(Arc<AtomicBool>);
+        impl Drop for Frees {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Then {
+            Nothing,
+            Again,
+            Fails,
+            /// The program itself says that it has failed.
+            Exits3,
+        }
+        let mut cases = Vec::new();
+        for kind in CliKind::ALL {
+            for stuck in ["one is left", "nobody knows", "the watcher"] {
+                for then in [Then::Nothing, Then::Again, Then::Fails, Then::Exits3] {
+                    if matches!(then, Then::Nothing | Then::Again) || stuck == "the watcher" {
+                        cases.push((kind, stuck, then));
+                    }
+                }
+            }
+        }
+        process::tests::side_by_side(
+            process::tests::A_FEW,
+            cases,
+            |(kind, stuck, then)| async move {
+                let case = format!("{kind:?}, {stuck}, {then:?}");
+                let name = format!("known-{}{}{}", kind as u8, &stuck[..3], then as u8);
+                let mut pc = Pc::answering(&name, kind);
+                // On a busy PC, its own end can take longer than half a second.
+                pc.set_watch();
+                if then == Then::Exits3 {
+                    let script = pc.exe(kind).with_file_name("script");
+                    let answer = std::fs::read_to_string(&script).unwrap();
+                    std::fs::write(script, format!("{answer}exit 3\n")).unwrap();
+                }
+                let is_stuck = Arc::new(AtomicBool::new(true));
+                let _frees = Frees(is_stuck.clone());
+                let looks: Arc<Mutex<Vec<Instant>>> = Arc::default();
+                let (holds, watcher) = (is_stuck.clone(), stuck == "the watcher");
+                let seen = looks.clone();
+                pc.interfere(move |now| {
+                    if watcher && now == process::tests::Moment::Watched {
+                        seen.lock().unwrap().push(Instant::now());
+                        while holds.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        if then == Then::Fails {
+                            std::panic::resume_unwind(Box::new("the watcher fails"));
+                        }
+                    }
+                });
+                if !watcher {
+                    let (holds, looks) = (is_stuck.clone(), looks.clone());
+                    pc.hook().active = Some(Arc::new(move |active| {
+                        looks.lock().unwrap().push(Instant::now());
+                        match holds.load(Ordering::SeqCst) {
+                            true => (stuck == "one is left").then_some(1),
+                            false => active,
+                        }
+                    }));
+                }
+                let id = ServiceId::from(kind);
+                let (aggregator, count) = on_pc(&pc, &[id]);
+                let asks = {
+                    let permits = aggregator.permits(Trigger::Scheduled, [true; 3]);
+                    let (runs, page) = (aggregator.clone(), aggregator.clone());
+                    let ask = |permits| async move { runs.run(permits).await };
+                    tokio::spawn(async move { page.ask_or_late(permits, ask).await })
+                };
+                // Long enough for everything else, and until it looks only now and then.
+                tokio::time::sleep(Duration::from_millis(5500)).await;
+                let is_slow = || {
+                    let looks = looks.lock().unwrap();
+                    if watcher {
+                        let long = Duration::from_millis(3500);
+                        return looks.first().is_some_and(|at| at.elapsed() >= long);
+                    }
+                    let far = |pair: &[Instant]| pair[1] - pair[0] >= Duration::from_millis(240);
+                    looks.len() > 3 && looks[looks.len() - 3..].windows(2).all(far)
+                };
+                let until = Instant::now() + Duration::from_secs(20);
+                while !is_slow() {
+                    assert!(Instant::now() < until, "{case}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                let view = || aggregator.snapshot().services[&id].clone();
+                assert_eq!(view().sync.phase, SyncPhase::Running, "{case}");
+                count.store(2999, Ordering::SeqCst);
+                aggregator.look_at_runs();
+                assert_eq!(view().sync.phase, SyncPhase::Running, "{case}");
+                assert!(!asks.is_finished(), "{case}");
+                count.store(3000, Ordering::SeqCst);
+                aggregator.look_at_runs();
+                assert_eq!(view().sync.phase, SyncPhase::CleanupDelayed, "{case}");
+                aggregator.tell_late();
+                asks.await.unwrap();
+                count.store(FIVE, Ordering::SeqCst);
+                let mut policy = Policy {
+                    enabled: ServiceId::ALL.map(|other| other == id),
+                    claude_source: ClaudeSource::Cli,
+                    ..ALL_ON
+                };
+                if then == Then::Again {
+                    for on in [false, true] {
+                        policy.revision += 1;
+                        policy.enabled[id as usize] = on;
+                        aggregator.apply(policy);
+                    }
+                }
+                for trigger in [Trigger::Scheduled, Trigger::Manual, Trigger::Connected] {
+                    assert!(aggregator.permits(trigger, [true; 3]).is_empty(), "{case}");
+                }
+                is_stuck.store(false, Ordering::SeqCst);
+                let until = Instant::now() + Duration::from_secs(20);
+                let is_there =
+                    |phase| matches!(phase, SyncPhase::CleanupDelayed | SyncPhase::Running);
+                while is_there(view().sync.phase) {
+                    assert!(Instant::now() < until, "{case}: {:?}", view());
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let view = view();
+                let has_numbers = view.weekly.is_some() || view.five_hour.is_some();
+                let code = match then {
+                    Then::Nothing | Then::Again => None,
+                    Then::Fails => Some("unexpectedChild"),
+                    Then::Exits3 => Some("unavailable"),
+                };
+                assert_eq!(view.error_code, code, "{case}");
+                assert_eq!(has_numbers, then == Then::Nothing, "{case}");
+                if then == Then::Nothing {
+                    // Seen when it was said, long before it was known.
+                    let age = view.sync.completed_at_ms.unwrap() - view.observed_at_ms.unwrap();
+                    assert!(age >= 3000, "{case}: {age}");
+                }
+                count.store(FIVE + REST - 1, Ordering::SeqCst);
+                assert!(
+                    aggregator.permits(Trigger::Manual, [true; 3]).is_empty(),
+                    "{case}"
+                );
+                count.store(FIVE + REST, Ordering::SeqCst);
+                assert_eq!(
+                    aggregator.permits(Trigger::Manual, [true; 3]).len(),
+                    1,
+                    "{case}"
+                );
+                assert_eq!(pc.starts(kind), 1, "{case}");
+                pc.assert_nothing_is_running();
+            },
+        );
     }
 
     #[tokio::test]

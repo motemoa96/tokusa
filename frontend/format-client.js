@@ -176,6 +176,7 @@
     noData: '지원하는 한도 정보가 없습니다',
     invalidData: '받은 정보를 해석할 수 없습니다',
     timeout: '응답이 늦어 중단했습니다',
+    cleanupDelayed: '이전 사용량 조회가 끝나지 않았습니다. 이전 조회가 끝난 것을 확인하고 다시 조회해주세요.',
     limited: '조회 제한 중입니다. 잠시 후 다시 시도하세요',
     unavailable: '잠시 후 다시 시도하세요',
     unsupportedResponse: '지원하지 않는 응답입니다. Claude 상태줄 방식을 이용하세요.',
@@ -192,6 +193,7 @@
 
   const SYNC_TEXT = '지금 동기화';
   const RUNNING_TEXT = '동기화 중…';
+  const DELAYED_TEXT = '이전 조회 종료 확인 중';
   const RESUME_TEXT = '지금 동기화를 눌러 조회를 시작하세요';
   const RESUME_CLI_TEXT = '지금 동기화로 조회를 재개하세요';
   const DISCOVER_TEXT = '지금 동기화로 설치 위치를 확인하세요';
@@ -251,9 +253,9 @@
       return { ...base, kind: 'disabled', label: NOT_CONNECTED_TEXT };
     }
     if (settings.resumeRequired) {
-      const { byUser, isBlocked } = nextQuery(key, { settings, snapshot }, nowMs);
+      const { byUser, isBlocked, isDelayed } = nextQuery(key, { settings, snapshot }, nowMs);
       // A sync would not help this one, so that is not what is needed.
-      if (isBlocked) return { ...base, kind: 'error', label: '조회 오류', notice: obstacleText(svc) };
+      if (isBlocked || isDelayed) return { ...base, kind: 'error', label: '조회 오류', notice: obstacleText(svc) };
       const text = usesCli(key, settings) ? stepText(key, settings) : RESUME_TEXT;
       return { ...base, kind: 'hold', label: '동기화 필요', notice: byUser ? text : '' };
     }
@@ -378,6 +380,8 @@
     const isReady = settings?.settingsState === 'ready';
     const mustResume = settings?.resumeRequired === true;
     const isRunning = svc?.sync?.phase === 'running' || hidden?.state === 'running';
+    // Its last run still has not ended, and nobody knows when it will.
+    const isDelayed = svc?.sync?.phase === 'cleanupDelayed';
     const waitMs = waitLeft(hidden ? hiddenWaitEnds(snapshot) : manualWaitEnds(svc), nowMs);
     const isManual = isCli && !refreshesItself(key, settings);
     // What is off cannot have stopped.
@@ -385,9 +389,10 @@
     // Without a known location nothing is asked by itself. A status line is looked at all the time.
     const dueAtMs = Number(svc?.sync?.retryAtMs) || 0;
     const isPlanned = !isCli || !svc || (dueAtMs > 0 && !isRunning);
-    const byItself = isReady && !mustResume && !isHeld && !isManual && !setup && !isBlocked && isPlanned;
+    const byItself = isReady && !mustResume && !isHeld && !isManual && !setup && !isBlocked && !isDelayed && isPlanned;
     return {
       isRunning,
+      isDelayed,
       waitMs,
       // Until it is asked by itself. During a limit only the end of that is told.
       dueMs: isCli && byItself && svc?.errorCode !== 'limited' ? waitLeft(dueAtMs, nowMs) : 0,
@@ -396,7 +401,7 @@
       isCleared: svc?.sync?.phase === 'cleared',
       isManual,
       isBlocked,
-      byUser: isReady && !isRunning && !isBlocked && waitMs === 0,
+      byUser: isReady && !isRunning && !isDelayed && !isBlocked && waitMs === 0,
       byItself,
     };
   }
@@ -430,6 +435,7 @@
       const next = nextQuery(key, { settings, snapshot }, nowMs);
       const svc = snapshot?.services?.[key];
       if (next.isRunning) running = true;
+      else if (next.isDelayed) obstacles.push(`${title}: ${DELAYED_TEXT}`);
       else if (next.isBlocked) obstacles.push(`${title}: ${obstacleText(svc)}`);
       else if (next.waitMs > 0) waits.push({ ...next, title });
       else if (next.byUser) possible = true;

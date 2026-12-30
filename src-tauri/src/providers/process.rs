@@ -8,7 +8,6 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -22,12 +21,13 @@ use windows_sys::Win32::System::SystemInformation::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
 
 use super::held::{Held, Place};
-use super::job::{execute, is_empty, Event, Launch};
-use super::timing::{Gate, Run};
+use super::job::{execute, is_empty, Event, Events, Launch};
+use super::timing::{Ending, Gate, Run, Watch};
 use super::{antigravity, claude, codex};
 use crate::cli_paths::{
     self, is_local_exe, CliKind, CliLocation, CliPathsError, Damaged, KnownLocation,
 };
+use crate::diagnostics::Track;
 use crate::models::{now_ms, FetchError, Observation};
 use tokusa_lib::local_paths::{compare, is_real_dir, on_local_drive, plain_path};
 
@@ -162,6 +162,7 @@ pub struct Places {
     machine: u16,
     /// The program of each CLI that passed every check, but that Windows did not start.
     refused: Mutex<[Option<(Place, FetchError)>; 3]>,
+    watch: Watch,
     #[cfg(test)]
     searches: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -205,11 +206,17 @@ impl Places {
             env: listed_env(|name| std::env::var_os(name)),
             machine,
             refused: Mutex::default(),
+            watch: Watch::default(),
             #[cfg(test)]
             searches: Default::default(),
             #[cfg(test)]
             hook: Default::default(),
         }
+    }
+
+    /// What the time of a run is measured with.
+    pub fn now(&self) -> Instant {
+        self.watch.now()
     }
 
     fn var(&self, name: &str) -> Option<&OsStr> {
@@ -637,11 +644,11 @@ fn chosen(location: &CliLocation) -> ChoiceResult {
 }
 
 /// Dropped too early, it ends a run: what has not begun never does, and what runs is told.
-pub struct Cancel(Option<(Arc<Gate>, Sender<Event>)>);
+pub struct Cancel(Option<(Arc<Gate>, Ending, Events)>);
 
 impl Cancel {
-    pub fn new(run: &Run, sender: Sender<Event>) -> Self {
-        Self(Some((run.gate().clone(), sender)))
+    pub fn new(run: &Run, events: Events) -> Self {
+        Self(Some((run.gate().clone(), run.ending(), events)))
     }
 
     /// The run has come to its own end.
@@ -652,9 +659,10 @@ impl Cancel {
 
 impl Drop for Cancel {
     fn drop(&mut self) {
-        if let Some((gate, sender)) = self.0.take() {
+        if let Some((gate, ending, events)) = self.0.take() {
             gate.void();
-            let _ = sender.send(Event::Cancelled);
+            ending.begins();
+            let _ = events.send(Event::Cancelled);
         }
     }
 }
@@ -667,7 +675,7 @@ pub async fn run(
     deadline: Instant,
     this_run: Run,
 ) -> Result<Observation, FetchError> {
-    let (sender, events) = channel();
+    let (sender, events) = Events::new(places.watch.clone());
     let cancel = Cancel::new(&this_run, sender.clone());
     let ask = move |this_run: &Run| -> Result<Observation, FetchError> {
         let Ready {
@@ -691,7 +699,8 @@ pub async fn run(
             },
             env: &env,
             dir: &dir,
-            gate: this_run.gate(),
+            run: this_run,
+            watch: &places.watch,
             #[cfg(test)]
             hook: places.hook.clone(),
         };
@@ -706,10 +715,19 @@ pub async fn run(
         match kind {
             CliKind::Claude => {
                 let mut stream = claude::Stream::default();
+                // When it said the last of it. To end it can take long.
+                let mut said_ms = now_ms();
                 let ended = execute(launch, deadline, channel, "", Ok(()), |line| {
+                    said_ms = now_ms();
                     stream.push_line(line).map(|()| codex::Step::Wait)
                 });
-                let result = ended.and_then(|()| stream.finish(now_ms()));
+                let result = ended.and_then(|()| {
+                    let said = stream.finish(said_ms);
+                    if said.is_err() {
+                        this_run.note(Track::fails_by_its_answer);
+                    }
+                    said
+                });
                 match result {
                     // This comes first whatever became of the file.
                     Err(FetchError::UnexpectedChild | FetchError::Disabled) => result,
@@ -816,6 +834,7 @@ pub mod tests {
     use serde_json::{json, Value};
     use std::future::Future;
     use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::mpsc::channel;
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::{
@@ -847,23 +866,30 @@ pub mod tests {
         Resumed,
         /// The program runs, but nothing of its output has been read.
         Reading,
+        /// The run has heard that the program itself has ended.
+        RootEnded,
         /// The result is known, but its processes have not been counted yet.
         Decided,
         /// It is told to end next.
         Ending,
         /// Nothing of it is left.
         Reaped,
+        /// The watcher has seen everything, but its thread has not ended yet.
+        Watched,
         /// It was replaced while it ran, and what is there now has not been checked yet.
         LetGo,
     }
 
     /// Gets the job as well, and whom the watcher tells.
-    type Inside = Arc<dyn Fn(Moment, HANDLE, &Sender<Event>) + Send + Sync>;
+    type Inside = Arc<dyn Fn(Moment, HANDLE, &Events) + Send + Sync>;
+    /// How many processes there are, instead of what Windows says.
+    type Active = Arc<dyn Fn(Option<u32>) -> Option<u32> + Send + Sync>;
 
     #[derive(Clone, Default)]
     pub struct Hook {
         act: Option<Arc<dyn Fn(Moment) + Send + Sync>>,
         inside: Option<Inside>,
+        pub active: Option<Active>,
         /// Windows does not let the program go.
         pub stuck: bool,
         /// The watcher hears of nothing but the first process.
@@ -885,13 +911,22 @@ pub mod tests {
             }
         }
 
+        pub fn counting(
+            active: impl Fn(Option<u32>) -> Option<u32> + Send + Sync + 'static,
+        ) -> Self {
+            Self {
+                active: Some(Arc::new(active)),
+                ..Self::default()
+            }
+        }
+
         pub fn at(&self, moment: Moment) {
             if let Some(act) = &self.act {
                 act(moment);
             }
         }
 
-        pub fn inside(&self, moment: Moment, job: HANDLE, events: &Sender<Event>) {
+        pub fn inside(&self, moment: Moment, job: HANDLE, events: &Events) {
             if let Some(inside) = &self.inside {
                 inside(moment, job, events);
             }
@@ -930,6 +965,7 @@ pub mod tests {
                 env: Vec::new(),
                 machine: exe_machine(&fs::File::open(fake_cli()).unwrap()).unwrap(),
                 refused: Default::default(),
+                watch: Default::default(),
                 searches: Default::default(),
                 hook: Default::default(),
             };
@@ -1032,7 +1068,7 @@ pub mod tests {
             self.interfere(move |now| {
                 if let Some((odd, _)) = odd.lock().unwrap().take_if(|(_, at)| *at == now) {
                     let of_run = of_run.lock().unwrap();
-                    let (job, events): &(usize, Sender<Event>) = of_run.as_ref().unwrap();
+                    let (job, events): &(usize, Events) = of_run.as_ref().unwrap();
                     if let Some(other) = odd.happen(*job as HANDLE, events) {
                         unsafe { CloseHandle(other) };
                     }
@@ -1051,6 +1087,7 @@ pub mod tests {
                 env: p.env.clone(),
                 machine: p.machine,
                 refused: Default::default(),
+                watch: p.watch.clone(),
                 searches: Default::default(),
                 hook: p.hook.clone(),
             })
@@ -1073,6 +1110,39 @@ pub mod tests {
                 CliKind::Antigravity => Self::with_agy(name, &agy_answer(0.8)),
                 CliKind::Claude => Self::with_claude(name, &claude_answer(25.0)),
             }
+        }
+
+        /// What is needed to run this one, without running it.
+        pub fn launch<T>(
+            &self,
+            kind: CliKind,
+            run: &Run,
+            watch: &Watch,
+            hook: Hook,
+            act: impl FnOnce(&Launch) -> T,
+        ) -> T {
+            let ready = self.places.prepare(kind).unwrap();
+            act(&Launch {
+                kind,
+                exe: &ready.exe,
+                args: "x",
+                env: &ready.env,
+                dir: &ready.dir,
+                run,
+                watch,
+                hook,
+            })
+        }
+
+        /// Its runs measure their time with this from now on.
+        pub fn set_watch(&mut self) -> Arc<Mutex<Instant>> {
+            let set = Arc::new(Mutex::new(Instant::now()));
+            self.places.watch.set = Some(set.clone());
+            set
+        }
+
+        pub fn hook(&mut self) -> &mut Hook {
+            &mut self.places.hook
         }
 
         pub fn exe(&self, kind: CliKind) -> PathBuf {
@@ -1394,7 +1464,7 @@ pub mod tests {
         assert_eq!(
             pc.note("input"),
             concat!(
-                r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"tokusa","title":"tokusa","version":"0.1.0"}}}"#,
+                r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"tokusa","title":"tokusa","version":"0.1.1"}}}"#,
                 "\n{\"method\":\"initialized\",\"params\":{}}\n{\"id\":2,\"method\":\"account/rateLimits/read\"}\n",
             )
         );
@@ -1628,20 +1698,27 @@ pub mod tests {
             args: "x",
             env: &pc.places.child_env(CliKind::Codex).unwrap(),
             dir: &work,
-            gate: &Gate::new(),
+            run: &Runs::default().begin(Arc::new(|| 0), Gate::new(), None),
+            watch: &Watch::default(),
             hook: Hook::when(Moment::Reading, || {
                 std::thread::sleep(Duration::from_millis(500))
             }),
         };
         let deadline = Instant::now() + PLENTY;
         let none = Err(FetchError::Unavailable);
-        let result: Result<Observation, _> =
-            execute(launch, deadline, channel(), "", none, |line| {
+        let result: Result<Observation, _> = execute(
+            launch,
+            deadline,
+            Events::new(Watch::default()),
+            "",
+            none,
+            |line| {
                 if line.starts_with(b"answer") {
                     return Ok(codex::Step::Done(Err(FetchError::Unavailable)));
                 }
                 Err(FetchError::InvalidData)
-            });
+            },
+        );
         assert_eq!(result, Err(FetchError::InvalidData));
         drop((exe, work));
         pc.assert_nothing_is_running();
@@ -1927,7 +2004,7 @@ pub mod tests {
 
     impl Odd {
         /// The other process, if there is one now. Whoever gets it has to close it.
-        fn happen(self, job: HANDLE, events: &Sender<Event>) -> Option<HANDLE> {
+        fn happen(self, job: HANDLE, events: &Events) -> Option<HANDLE> {
             use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
             match self {
                 Self::Nothing => None,
@@ -2080,7 +2157,8 @@ pub mod tests {
                 args: codex::ARGS,
                 env: &pc.places.child_env(CliKind::Codex)?,
                 dir,
-                gate: &Gate::new(),
+                run: &Runs::default().begin(Arc::new(|| 0), Gate::new(), None),
+                watch: &Watch::default(),
                 hook: Hook::default(),
             };
             let mut session = codex::Session::default();
@@ -2089,7 +2167,7 @@ pub mod tests {
             execute(
                 launch,
                 deadline,
-                channel(),
+                Events::new(Watch::default()),
                 codex::INITIALIZE,
                 none,
                 |line| session.receive(line, now_ms()),
@@ -2395,19 +2473,19 @@ pub mod tests {
         let start = format!("start agy.exe child\n{}", agy_answer(0.8));
         for (name, child, expected) in [
             ("grace-short", "sleep 100\n", None),
-            (
-                "grace-long",
-                "sleep 60000\n",
-                Some(FetchError::UnexpectedChild),
-            ),
+            ("grace-long", "sleep 60000\n", Some(FetchError::Unavailable)),
             (
                 "grace-other",
                 "sleep 100\nstart helper.exe last\n",
                 Some(FetchError::UnexpectedChild),
             ),
         ] {
-            let pc = Pc::with_agy(name, &start);
+            let mut pc = Pc::with_agy(name, &start);
             pc.install(&pc.agy().with_file_name("helper.exe"));
+            // How long it takes to start the others depends on the PC, so no time passes meanwhile.
+            if name != "grace-long" {
+                pc.set_watch();
+            }
             pc.agy_script("child", child);
             pc.agy_script("last", "");
             let started = Instant::now();
@@ -2416,18 +2494,72 @@ pub mod tests {
             pc.assert_nothing_is_running();
         }
         // The time for the whole request is not extended by it.
-        let pc = Pc::with_agy("grace-deadline", &start);
+        let mut pc = Pc::with_agy("grace-deadline", &start);
         pc.agy_script("child", "sleep 60000\n");
-        let mut result = Err(FetchError::Timeout);
-        for _ in 0..20 {
-            // Still busy with starting on a slow machine: that is not the case looked for.
-            if result != Err(FetchError::Timeout) {
-                break;
+        let set = pc.set_watch();
+        let deadline = *set.lock().unwrap() + Duration::from_millis(400);
+        pc.interfere(move |now| {
+            if now == Moment::RootEnded {
+                *set.lock().unwrap() = deadline;
             }
-            result = pc.run_agy_for(Duration::from_millis(400)).await;
-        }
-        assert_eq!(result, Err(FetchError::UnexpectedChild));
+        });
+        let result = run_until(pc.places(), CliKind::Antigravity, deadline).await;
+        assert_eq!(result, Err(FetchError::Unavailable));
         pc.assert_nothing_is_running();
+    }
+
+    /// What it left behind was allowed, or it has just failed. Something else that is wrong still
+    /// comes first, also if that is known only at the very end.
+    #[test]
+    fn an_ordinary_failure_hides_nothing_unexpected() {
+        let mut cases = Vec::new();
+        for (kind, leaves) in [
+            (CliKind::Claude, false),
+            (CliKind::Codex, false),
+            (CliKind::Antigravity, false),
+            (CliKind::Antigravity, true),
+        ] {
+            for (odd, moment) in [
+                (Odd::Nothing, Moment::Decided),
+                (Odd::Alarm, Moment::Decided),
+                (Odd::Stranger, Moment::Decided),
+                (Odd::Unseen, Moment::Decided),
+                (Odd::Alarm, Moment::Ending),
+                (Odd::Alarm, Moment::Reaped),
+                // Here the watcher itself fails.
+                (Odd::Nothing, Moment::Watched),
+            ] {
+                cases.push((kind, leaves, odd, moment));
+            }
+        }
+        side_by_side(A_FEW, cases, |(kind, leaves, odd, moment)| async move {
+            let case = format!("{kind:?} {leaves} {odd:?} {moment:?}");
+            let (k, o, m) = (kind as u8, odd as u8, moment as u8);
+            let mut pc = Pc::answering(&format!("fails-{k}{o}{m}{leaves}"), kind);
+            let script = pc.exe(kind).with_file_name("script");
+            if leaves {
+                pc.agy_script("child", "sleep 60000\n");
+                let answer = agy_answer(0.8);
+                fs::write(script, format!("start agy.exe child\n{answer}")).unwrap();
+            } else {
+                fs::write(script, "exit 3\n").unwrap();
+            }
+            pc.places.hook.deaf = odd == Odd::Unseen;
+            let fails = moment == Moment::Watched;
+            pc.interfere_oddly(Arc::new(Mutex::new(Some((odd, moment)))), move |now| {
+                if fails && now == Moment::Watched {
+                    std::panic::resume_unwind(Box::new("the watcher fails"));
+                }
+            });
+            let runs = Runs::default();
+            let result = run_of(&runs, pc.places(), kind, Instant::now() + PLENTY).await;
+            let expected = match odd {
+                Odd::Nothing if !fails => FetchError::Unavailable,
+                _ => FetchError::UnexpectedChild,
+            };
+            assert_eq!(result, Err(expected), "{case}");
+            pc.assert_nothing_is_running();
+        });
     }
 
     #[tokio::test]

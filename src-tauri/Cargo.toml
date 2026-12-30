@@ -1,6 +1,6 @@
 [package]
 name = "tokusa"
-version = "0.1.0"
+version = "0.1.1"
 description = "Windows taskbar mini-bar and system tray monitor for Claude, Codex, and Antigravity usage limits"
 edition = "2021"
 license = "MIT"

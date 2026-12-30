@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(
             format!("{INITIALIZE}{READ_LIMITS}"),
             concat!(
-                r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"tokusa","title":"tokusa","version":"0.1.0"}}}"#,
+                r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"tokusa","title":"tokusa","version":"0.1.1"}}}"#,
                 "\n",
                 r#"{"method":"initialized","params":{}}"#,
                 "\n",

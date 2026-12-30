@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cli_paths;
+mod diagnostics;
 mod models;
 #[cfg(test)]
 mod orders;
@@ -29,6 +30,7 @@ use tauri::{
 };
 
 use cli_paths::CliKind;
+use diagnostics::Log;
 use models::{
     now_ms, AppPayload, BarPosition, ServiceId, SyncChoice, TaskbarMetrics, UsageSnapshot,
 };
@@ -100,6 +102,7 @@ impl AppState {
         let places = Arc::new(Places::system());
         let claude = LimitsFile::system();
         let aggregator = UsageAggregator::new(places.clone(), claude.clone());
+        let aggregator = aggregator.with_log(Log::system());
 
         Self {
             core: Core::new(store, aggregator, places, claude),
@@ -450,7 +453,7 @@ fn spawn_toggle_popup(app: &AppHandle) {
 
 fn build_context_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let state = app.state::<AppState>();
-    let view = state.core.state().1;
+    let (snapshot, view) = state.core.state();
     let settings = &view.settings;
     let popup_visible = app
         .get_webview_window("popup")
@@ -471,7 +474,9 @@ fn build_context_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let item_toggle = MenuItemBuilder::with_id("toggle_popup", toggle_label).build(app)?;
     let sync = state.core.aggregator.sync_choice();
     let connected = settings.enabled_services.flags().contains(&true);
-    let item_refresh = MenuItemBuilder::with_id("refresh_now", sync_label(sync, connected))
+    let is_late = snapshot.services.values().any(tray_icon::is_late);
+    let label = sync_label(sync, connected, is_late);
+    let item_refresh = MenuItemBuilder::with_id("refresh_now", label)
         .enabled(sync == Some(SyncChoice::Possible))
         .build(app)?;
     let item_visible = CheckMenuItemBuilder::with_id("bar_visible", "작업 표시줄 미니바 표시")
@@ -519,13 +524,15 @@ fn build_context_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 }
 
 /// The menu is made long before it is opened, so it names a time and not a number of seconds.
-fn sync_label(sync: Option<SyncChoice>, connected: bool) -> String {
+/// `is_late` is about the services that are shown.
+fn sync_label(sync: Option<SyncChoice>, connected: bool, is_late: bool) -> String {
     match sync {
         Some(SyncChoice::Possible) => "지금 동기화".to_string(),
         Some(SyncChoice::Running) => "지금 동기화 (동기화 중…)".to_string(),
         Some(SyncChoice::WaitUntil(until)) => {
             format!("지금 동기화 ({} 이후 가능)", clock_time(until))
         }
+        None if is_late => "지금 동기화 (동기화 중…)".to_string(),
         None if connected => "지금 동기화 (설정에서 연결을 확인하세요)".to_string(),
         None => "지금 동기화 (연결 안 됨)".to_string(),
     }
@@ -716,7 +723,12 @@ fn get_state(state: tauri::State<'_, AppState>) -> AppPayload {
 
 #[tauri::command]
 async fn refresh_usage(app: AppHandle) -> AppPayload {
-    refresh(&app, Trigger::Manual, ALL_SERVICES).await;
+    let core = &app.state::<AppState>().core;
+    let plan = core.prepare_query(Trigger::Manual, ALL_SERVICES);
+    show_change(&app, plan.change);
+    let asking = app.clone();
+    let ask = |permits| async move { query(&asking, permits).await };
+    core.aggregator.ask_or_late(plan.permits, ask).await;
     app.state::<AppState>().payload()
 }
 
@@ -1053,9 +1065,9 @@ async fn open_bar_context_menu(app: AppHandle) {
 
 #[tauri::command]
 fn quit_app(app: AppHandle) {
-    app.state::<AppState>()
-        .is_quitting
-        .store(true, Ordering::Relaxed);
+    let state = app.state::<AppState>();
+    state.is_quitting.store(true, Ordering::Relaxed);
+    state.core.aggregator.quit();
     app.exit(0);
 }
 
@@ -1166,6 +1178,7 @@ fn main() {
                     let next = refresh_app.state::<AppState>().core.aggregator.next_look();
                     tokio::time::sleep(next).await;
                     let aggregator = &refresh_app.state::<AppState>().core.aggregator;
+                    aggregator.look_at_runs();
                     if aggregator.is_due() {
                         // A slow service must not delay the others.
                         let app = refresh_app.clone();
@@ -1178,6 +1191,7 @@ fn main() {
                     if watch.has_changed(aggregator.shown()) {
                         broadcast_state(&refresh_app);
                     }
+                    aggregator.tell_late();
                 }
             });
 

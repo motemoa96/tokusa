@@ -12,6 +12,7 @@
     "limitsUnavailable": "한도 정보가 제공되지 않았습니다. Claude Code의 로그인과 사용 환경을 확인하세요.",
     "invalidData": "받은 정보를 해석할 수 없습니다",
     "timeout": "응답이 늦어 중단했습니다",
+    "cleanupDelayed": "이전 사용량 조회가 끝나지 않았습니다. 이전 조회가 끝난 것을 확인하고 다시 조회해주세요.",
     "limited": "조회 제한 중입니다. 잠시 후 다시 시도하세요",
     "unavailable": "잠시 후 다시 시도하세요"
   },

@@ -381,6 +381,11 @@ fn is_blocked(id: ServiceId, seen: Option<&ServiceView>, view: &SettingsView) ->
     runs_cli && (must_choose || OBSTACLES.contains(&code))
 }
 
+/// Whether its last run still has not ended, and nobody knows when it will.
+pub fn is_late(seen: &ServiceView) -> bool {
+    seen.sync.phase == SyncPhase::CleanupDelayed
+}
+
 /// Whether a sync would ask this service now. The same rule as `nextQuery` in the pages.
 fn can_sync(id: ServiceId, seen: Option<&ServiceView>, view: &SettingsView) -> bool {
     if is_blocked(id, seen, view) {
@@ -388,7 +393,7 @@ fn can_sync(id: ServiceId, seen: Option<&ServiceView>, view: &SettingsView) -> b
     }
     // As long as the app tells of a wait, it is not over, whatever the clock says.
     let waits = seen.is_some_and(|seen| {
-        seen.sync.phase == SyncPhase::Running || seen.sync.manual_at_ms.is_some()
+        seen.sync.phase == SyncPhase::Running || seen.sync.manual_at_ms.is_some() || is_late(seen)
     });
     view.runtime.settings_state == SettingsState::Ready && !waits
 }
@@ -418,7 +423,8 @@ fn service_line(
 ) -> [String; 3] {
     let name = bar.service.name();
     let abbreviation = bar.service.abbreviation();
-    if view.runtime.resume_required && !is_blocked(bar.service, seen, view) {
+    let has_reason = is_blocked(bar.service, seen, view) || seen.is_some_and(is_late);
+    if view.runtime.resume_required && !has_reason {
         let text = if can_sync(bar.service, seen, view) {
             "지금 동기화를 눌러 조회를 시작하세요"
         } else {
@@ -574,7 +580,7 @@ pub fn build_tray_tooltip(
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::models::{SyncState, WindowAvailability};
+    use crate::models::{SyncChoice, SyncState, WindowAvailability};
     use crate::settings::SettingsStore;
     use crate::theme::{SystemColors, SystemLook};
     use crate::win32::RunEntry;
@@ -943,7 +949,7 @@ pub mod tests {
         let codes: Vec<&'static str> = codes
             .map(|code| -> &'static str { code.clone().leak() })
             .collect();
-        assert_eq!(codes.len(), 14);
+        assert_eq!(codes.len(), 15);
         // Only Claude can have these.
         let of_claude = [
             "unsupportedResponse",
@@ -982,6 +988,10 @@ pub mod tests {
                     assert_eq!(lines.len(), 3, "{tip}");
                     let values = [a, b, c].iter().filter(|(_, s)| s.weekly.is_some()).count();
                     assert!(!tip.contains("경고"), "{tip}");
+                    // Next to this one, another reason may have no room.
+                    let is_long = [a, b, c]
+                        .iter()
+                        .any(|(code, _)| *code == Some("cleanupDelayed"));
                     for (line, (code, seen)) in lines.iter().zip([a, b, c]) {
                         if seen.weekly.is_some() {
                             for part in ["기본→7d 잔여 0.1%", "마지막 값 · 59분 전"] {
@@ -995,7 +1005,7 @@ pub mod tests {
                             // Written out in full if there is not much else to say.
                             let full = line.contains(text);
                             assert!(full || line.contains("조회 실패"), "{tip}");
-                            assert!(full || values >= 1, "{tip}");
+                            assert!(full || values >= 1 || is_long, "{tip}");
                         }
                     }
                 }
@@ -1095,6 +1105,60 @@ pub mod tests {
                     assert!(names.iter().any(|name| line.starts_with(name)), "{tip}");
                 }
             }
+        }
+    }
+
+    /// What still has not ended is told as that, and nobody is told to press or how long to wait.
+    #[test]
+    fn what_does_not_end_is_told_in_the_tooltip_and_the_menu() {
+        let late_text = error_text("cleanupDelayed");
+        let mut late = seen(None, None);
+        late.status = ServiceStatus::Error;
+        late.error_code = Some("cleanupDelayed");
+        late.sync.phase = SyncPhase::CleanupDelayed;
+        late.observed_at_ms = None;
+        let mut view = view(CODEX);
+        view.runtime.settings_state = SettingsState::Ready;
+        let line = format!("tokusa\nCodex: 기본 — · {late_text} · 관측 없음");
+        for resume in [false, true] {
+            view.runtime.resume_required = resume;
+            assert_eq!(one(&late, &view, NOW).1, line, "{resume}");
+        }
+        view.runtime.resume_required = false;
+        let mut with_value = seen(Some(20.0), None);
+        with_value.status = ServiceStatus::Error;
+        with_value.error_code = late.error_code;
+        with_value.sync.phase = late.sync.phase;
+        let tip = one(&with_value, &view, NOW + 16 * MINUTE).1;
+        assert!(tip.contains("사용 20%"), "{tip}");
+        let end = format!("{late_text} · 마지막 값 · 16분 전");
+        assert!(tip.ends_with(&end), "{tip}");
+        let mut strange = late.clone();
+        strange.error_code = Some("unexpectedChild");
+        let tip = one(&strange, &view, NOW).1;
+        assert!(tip.contains(error_text("unexpectedChild")), "{tip}");
+
+        let at = NOW + MINUTE;
+        let wait = format!("지금 동기화 ({} 이후 가능)", crate::clock_time(at));
+        for (sync, connected, is_late, label) in [
+            (None, true, true, "지금 동기화 (동기화 중…)"),
+            (
+                None,
+                true,
+                false,
+                "지금 동기화 (설정에서 연결을 확인하세요)",
+            ),
+            (None, false, false, "지금 동기화 (연결 안 됨)"),
+            (
+                Some(SyncChoice::Running),
+                true,
+                true,
+                "지금 동기화 (동기화 중…)",
+            ),
+            (Some(SyncChoice::Possible), true, true, "지금 동기화"),
+            (Some(SyncChoice::WaitUntil(at)), true, true, wait.as_str()),
+        ] {
+            assert_eq!(crate::sync_label(sync, connected, is_late), label);
         }
     }
 

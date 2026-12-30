@@ -231,7 +231,7 @@ test('each error code has its own fixed text', async () => {
     assert.equal(popup.match(/notice-box error">([^<]+)</)[1], text);
     assert.equal(bar.match(/title="Claude: ([^"|]+) \| 최근 수신/)[1], text);
   }
-  assert.equal(Object.keys(messages.errors).length, 14);
+  assert.equal(Object.keys(messages.errors).length, 15);
 });
 
 test('settings warnings are shown together', async () => {
@@ -972,6 +972,92 @@ test('the sync button follows a service that is hidden, shown again and disconne
   }
 });
 
+test('a CLI that does not end is told as that everywhere, and keeps only itself from being asked', async () => {
+  const at = NOW + 10 * MINUTE;
+  const TITLES = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' };
+  const none = { fiveHour: null, weekly: null, observedAtMs: null };
+  const late = (errorCode = 'cleanupDelayed', changes = {}) =>
+    service({ status: 'error', errorCode, sync: { phase: 'cleanupDelayed', completedAtMs: null, retryAtMs: null, manualAtMs: null }, ...changes });
+  const running = service({ status: 'loading', sync: { phase: 'running', completedAtMs: null, retryAtMs: null } });
+  const rests = service({ sync: { phase: 'updated', completedAtMs: at, retryAtMs: null, manualAtMs: at + 65_000 } });
+  for (const key of KEYS) {
+    const [other, third] = KEYS.filter((name) => name !== key);
+    const line = `${TITLES[key]}: 이전 조회 종료 확인 중`;
+    let state;
+    const [bar, popup] = [await load('bar', { getState: async () => payload() }), await load('popup', { getState: async () => payload() })];
+    const look = (services, settings = {}, hiddenSync = undefined, now = at) => {
+      const enabledServices = Object.fromEntries(Object.keys(services).map((name) => [name, true]));
+      state = payload({ enabledServices, claudeSource: 'cli', autoRefresh: flags(true), ...settings, services });
+      state.snapshot.hiddenSync = hiddenSync;
+      for (const app of [bar, popup]) {
+        app.now = now;
+        app.event(state);
+      }
+      const button = popup.elements['btn-refresh'];
+      const cards = popup.html().match(/<article[\s\S]*?<\/article>/g) ?? [];
+      return {
+        button: [popup.elements['sync-tip'].textContent, button.classList.contains('spinning'), blocked(button)],
+        card: cards.find((html) => html.includes(`service-icon ${key}"`)) ?? '',
+        all: `${bar.html()}\n${popup.html()}\n${popup.elements[`conn-notice-${key}`].textContent}`,
+      };
+    };
+    // Alone, with and without its values, which get old as always.
+    let seen = look({ [key]: late() });
+    assert.deepEqual(seen.button, [`지금 동기화\n${line}`, false, true]);
+    assert.match(seen.card, new RegExp(`>조회 오류<[\\s\\S]*>100%<[\\s\\S]*notice-box error">${DELAYED} · 이전 값<`));
+    assert.doesNotMatch(seen.all, /동기화 중|초 뒤에|방금 갱신|누르세요|다시 시도/);
+    assert.match(bar.html(), new RegExp(`title="${TITLES[key]} \\(${DELAYED} · 이전 값\\)[\\s\\S]*svc-age">이전 값<`));
+    seen = look({ [key]: late() }, {}, undefined, NOW + 16 * MINUTE);
+    assert.match(seen.card, new RegExp(`error">${DELAYED}<[\\s\\S]*마지막 값 · 16분 전`));
+    seen = look({ [key]: late() }, {}, undefined, NOW + 60 * MINUTE);
+    assert.doesNotMatch(seen.card, /%|마지막 값|이전 값/);
+    seen = look({ [key]: late('cleanupDelayed', none) });
+    assert.match(seen.card, new RegExp(`>조회 오류<[\\s\\S]*error">${DELAYED}<`));
+    assert.match(bar.html(), new RegExp(`title="${TITLES[key]}: ${DELAYED} \\| 관측 없음"[\\s\\S]*offline-label">조회 오류<`));
+    assert.doesNotMatch(seen.all, /동기화 중|아직 조회하지|누르세요|초 뒤에/);
+    // An unexpected program is the better reason, and what is awaited stays next to the button.
+    const held = { autoRefresh: flags(true), retryRequiresUser: { [key]: true } };
+    seen = look({ [key]: late('unexpectedChild') }, held);
+    assert.deepEqual(seen.button, [`지금 동기화\n${line}`, false, true]);
+    assert.match(seen.card, new RegExp(`error">${messages.errors.unexpectedChild} · 이전 값<[\\s\\S]*<li>예약 중단</li>`));
+    assert.doesNotMatch(seen.all, /이전 사용량 조회가 끝나지|누르세요|지금 동기화하거나|위치 재설정/);
+    // Next to others: what one of these does comes first, and one that can be asked is asked.
+    for (const [services, button] of [
+      [{ [key]: late(), [other]: service() }, [`지금 동기화\n${line}`, false, false]],
+      [{ [key]: late(), [other]: running }, ['동기화 중…', true, true]],
+      [{ [key]: late(), [other]: running, [third]: service() }, ['동기화 중…', true, false]],
+      [{ [key]: late(), [other]: rests }, [`지금 동기화\n${TITLES[other]}는 1분 5초 ${AGAIN}\n${line}`, false, true]],
+      [{ [key]: late(), [other]: rests, [third]: service() }, [`지금 동기화\n${TITLES[other]}는 1분 5초 ${AGAIN}\n${line}`, false, false]],
+    ]) {
+      assert.deepEqual(look(services).button, button);
+    }
+    const all = KEYS.map((name) => `${TITLES[name]}: 이전 조회 종료 확인 중`).join('\n');
+    assert.deepEqual(look(Object.fromEntries(KEYS.map((name) => [name, late()]))).button, [`지금 동기화\n${all}`, false, true]);
+    // Hidden, nothing is known about it, and it does not count.
+    const hides = (...names) => ({ enabledServices: flags(true), showServices: Object.fromEntries(KEYS.map((name) => [name, !names.includes(name)])) });
+    const check = '지금 동기화\n설정에서 연결을 확인하세요';
+    for (const [services, settings, hiddenSync, button] of [
+      [{ [other]: service(), [third]: service() }, hides(key), undefined, ['지금 동기화', false, false]],
+      [{ [other]: rests, [third]: rests }, hides(key), undefined, [`지금 동기화\n${[other, third].map((name) => `${TITLES[name]}는 1분 5초 ${AGAIN}`).join('\n')}`, false, true]],
+      [{ [third]: late() }, hides(key, other), { state: 'possible' }, [`지금 동기화\n${TITLES[third]}: 이전 조회 종료 확인 중`, false, false]],
+      [{}, hides(...KEYS), undefined, [check, false, true]],
+      [{}, hides(...KEYS), { state: 'possible' }, ['지금 동기화', false, false]],
+    ]) {
+      seen = look(services, settings, hiddenSync);
+      assert.deepEqual(seen.button, button);
+      assert.equal(seen.card, '');
+      assert.doesNotMatch(seen.all, new RegExp(`${TITLES[key]}(는|:| \\()`));
+      if (!services[third]?.errorCode) assert.doesNotMatch(seen.all, /끝나지 않았습니다/);
+    }
+    // It goes on as soon as the app says so, and then waits like after every answer.
+    look({ [key]: running });
+    assert.deepEqual(look({ [key]: late(), [other]: service() }).button, [`지금 동기화\n${line}`, false, false]);
+    seen = look({ [key]: rests, [other]: service() });
+    assert.deepEqual(seen.button, [`지금 동기화\n${TITLES[key]}는 1분 5초 ${AGAIN}`, false, false]);
+    assert.doesNotMatch(seen.all, /종료 확인|끝나지 않았습니다|조회 오류/);
+  }
+});
+
 test('a percentage is rounded once, from the number that was received', async () => {
   for (const [used, asUsed, asRemaining] of [
     [89.44, 89, 11],
@@ -1459,6 +1545,7 @@ test('what is said about a last value of Codex and Antigravity depends on what c
   }
 });
 
+const DELAYED = messages.errors.cleanupDelayed;
 /** What to do about a program that is not where it was, or that was never chosen. */
 const RELOCATE = '설정에서 [위치 재설정]을 누르세요.';
 const PICK = '설정에서 [파일 선택]을 누르세요.';
@@ -1501,6 +1588,9 @@ function* everyState(key, claudeSource = 'statusline') {
       environment: [{ phase: 'failed', completedAtMs: done(MINUTE) }, 'environmentUnsupported'],
       cleared: [{ phase: 'cleared', completedAtMs: null }, null],
       replaced: [{ phase: 'cleared', completedAtMs: done(70_000) }, null],
+      // Its last run still has not ended, and maybe there was an unexpected program.
+      delayed: [{ phase: 'cleanupDelayed', completedAtMs: null }, 'cleanupDelayed'],
+      strayed: [{ phase: 'cleanupDelayed', completedAtMs: null }, 'unexpectedChild'],
     });
   }
   if (isClaudeCli) {
@@ -1518,12 +1608,14 @@ function* everyState(key, claudeSource = 'statusline') {
             for (const manual of either)
               for (const setup of isCli ? [undefined, 'discoverOnce', 'chooseRequired'] : [undefined]) {
                 const isRunning = sync.phase === 'running';
+                const isDelayed = sync.phase === 'cleanupDelayed';
                 const isAllowed = settingsState === 'ready' && !resumeRequired;
                 const isObstacle = isCli && ['missingCli', 'trafficRestricted', 'environmentUnsupported'].includes(found);
                 const isBlocked = isObstacle || setup === 'chooseRequired';
                 // The app says so of a location that has to be chosen, whatever a request has found.
-                const errorCode = setup === 'chooseRequired' && !isObstacle ? 'missingCli' : found;
-                const isScheduled = isCli && isAllowed && !held && !manual && !setup && !isBlocked;
+                const missing = isDelayed ? 'cleanupDelayed' : 'missingCli';
+                const errorCode = setup === 'chooseRequired' && !isObstacle ? missing : found;
+                const isScheduled = isCli && isAllowed && !held && !manual && !setup && !isBlocked && !isDelayed;
                 const svc = received(82, 92, {
                   status: errorCode ? 'error' : 'ok',
                   errorCode,
@@ -1540,13 +1632,13 @@ function* everyState(key, claudeSource = 'statusline') {
                   name: [key, query, value, settingsState, resumeRequired && 'resume', held && 'held', manual && 'manual', setup, isClaudeCli && 'cli'].filter(Boolean).join(' '),
                   state,
                   at,
-                  ...{ query, value, manual, setup, isClaudeCli, isBlocked, isRunning },
+                  ...{ query, value, manual, setup, isClaudeCli, isBlocked, isRunning, isDelayed },
                   // What was off anyway has not stopped.
                   held: held && !manual,
                   isCli,
                   ...{ isAllowed, isScheduled, waits, errorCode, isError: errorCode !== null },
                   // Whether [sync now] would ask this service. On hold, that is what it is for.
-                  canPress: settingsState === 'ready' && !isRunning && !waits && !isBlocked,
+                  canPress: settingsState === 'ready' && !isRunning && !isDelayed && !waits && !isBlocked,
                 };
               }
 }
@@ -1578,7 +1670,7 @@ test('nobody is told to press, or to wait for, what does nothing in any state', 
       check(!blocked(popup.elements['btn-refresh']) || !presses.test(all), 'told to press a button that is off');
       check((it.isAllowed && !it.isClaudeCli) || !/새 값을 기다리는|한도 정보를 기다리고/.test(all), 'told to wait for Claude Code');
       check((it.isScheduled && !it.isRunning) || !all.includes(BEGINS), 'told when it goes on');
-      check(!it.isBlocked || !/다시 조회할 수/.test(all), 'told that a wait is all that is in the way');
+      check(!it.isBlocked || !/다시 조회할 수/.test(all.replaceAll(DELAYED, '')), 'told that a wait is all that is in the way');
       check(it.isClaudeCli || !/Claude는 /.test(all), 'told of the CLI of Claude');
       check(!/후 가능|후 지금|지금 동기화 가능|다음 예약|다음 자동 갱신|자동 갱신 꺼짐/.test(all), 'an old wording');
       const isOffered = !blocked(popup.elements['btn-refresh']);
@@ -1587,6 +1679,13 @@ test('nobody is told to press, or to wait for, what does nothing in any state', 
       offered += Number(isOffered);
       // FNV-1a.
       sum = BigInt.asUintN(64, (sum ^ BigInt(isOffered)) * 0x100000001b3n);
+      // It is told that nobody knows how long this takes, on the card and next to the button.
+      const tip = popup.elements['sync-tip'].textContent;
+      check(tip.includes('이전 조회 종료 확인 중') === it.isDelayed, 'does not say that its end is awaited');
+      if (it.isDelayed) {
+        check(own.includes(messages.errors[it.errorCode]) && own.includes('조회 오류'), 'does not say why it is not asked');
+        check(!/방금|초 뒤에|다시 시도하세요/.test(all) && !popup.elements['btn-refresh'].classList.contains('spinning'), 'told more than is known');
+      }
       // What is in the way is told, and what to do about its place.
       if (it.isBlocked && !it.isRunning) {
         check(own.includes(messages.errors[it.errorCode]), 'does not say what is in the way');
@@ -1641,7 +1740,7 @@ test('nobody is told to press, or to wait for, what does nothing in any state', 
     sums.push([source ? `${key} ${source}` : key, own_states, offered, sum]);
   }
   assert.deepEqual(sums, apps.map(([, name, all, on, sum]) => [name, Number(all), Number(on), BigInt(sum.replaceAll('_', ''))]));
-  assert.equal(states, 210 + 2 * 18 * 360 + 20 * 360);
+  assert.equal(states, 210 + 2 * 20 * 360 + 22 * 360);
   const kinds = [...problems].reduce((all, problem) => {
     const [what] = problem.split(': ');
     return { ...all, [what]: [...(all[what] ?? []), problem.slice(what.length + 2)] };

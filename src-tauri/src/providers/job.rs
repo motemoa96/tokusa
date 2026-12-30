@@ -10,7 +10,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, SendError, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -46,8 +46,9 @@ use windows_sys::Win32::System::IO::{
 use super::codex::Step;
 use super::held::{Held, Place};
 use super::process::ChildEnv;
-use super::timing::Gate;
+use super::timing::{Ending, Gate, Run, Watch};
 use crate::cli_paths::CliKind;
+use crate::diagnostics::Track;
 use crate::models::FetchError;
 use tokusa_lib::local_paths::is_real_dir;
 
@@ -79,10 +80,32 @@ pub enum Event {
     },
     UnexpectedChild,
     /// The program itself has ended. What it started may still run.
-    RootEnded(Instant),
+    RootEnded,
     /// Every process has ended. Carries how many were seen starting.
     AllEnded(u32),
+    /// The same, but nobody has told it. Windows was asked.
+    NoneLeft,
     Cancelled,
+}
+
+/// An event and when it was told.
+pub type Told = (Instant, Event);
+
+#[derive(Clone)]
+pub struct Events {
+    sender: Sender<Told>,
+    watch: Watch,
+}
+
+impl Events {
+    pub fn new(watch: Watch) -> (Self, Receiver<Told>) {
+        let (sender, events) = channel();
+        (Self { sender, watch }, events)
+    }
+
+    pub fn send(&self, event: Event) -> Result<(), SendError<Told>> {
+        self.sender.send((self.watch.now(), event))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,8 +229,9 @@ pub struct Launch<'a> {
     pub args: &'static str,
     pub env: &'a ChildEnv,
     pub dir: &'a Held,
-    /// Void once the program is not wanted any more, as long as it has not begun to run.
-    pub gate: &'a Gate,
+    /// Its gate is void once the program is not wanted any more, as long as that has not begun to run.
+    pub run: &'a Run,
+    pub watch: &'a Watch,
     #[cfg(test)]
     pub hook: super::process::tests::Hook,
 }
@@ -220,7 +244,7 @@ pub struct Launch<'a> {
 pub fn execute<T>(
     launch: Launch,
     deadline: Instant,
-    (sender, events): (Sender<Event>, Receiver<Event>),
+    (sender, events): (Events, Receiver<Told>),
     opening: &str,
     none: Result<T, FetchError>,
     reply: impl FnMut(&[u8]) -> Result<Step<T>, FetchError>,
@@ -232,9 +256,13 @@ pub fn execute<T>(
         begun.and_then(|()| converse(&mut running, deadline, &events, opening, none, reply));
     #[cfg(test)]
     launch.hook.at(super::process::tests::Moment::Decided);
-    let all_seen = running.finish(launch.gate.has_begun());
-    let mut left = events.try_iter();
-    if !all_seen || left.any(|event| matches!(event, Event::UnexpectedChild)) {
+    if matches!(result, Err(FetchError::UnexpectedChild)) {
+        launch.run.warn();
+    }
+    if result.is_err() {
+        launch.run.note(Track::fails);
+    }
+    if !running.finish(launch.run, &events) {
         return Err(FetchError::UnexpectedChild);
     }
     result
@@ -243,16 +271,16 @@ pub fn execute<T>(
 /// Judges a program that has not run yet. It has no output and no children, so other than a
 /// cancellation nothing can have been reported unless it is lost already.
 fn still_wanted(
-    gate: &Gate,
+    launch: &Launch,
     deadline: Instant,
-    events: &Receiver<Event>,
+    events: &Receiver<Told>,
 ) -> Result<(), FetchError> {
-    match events.try_recv() {
+    match events.try_recv().map(|(_, event)| event) {
         Ok(Event::Cancelled) => Err(FetchError::Disabled),
         Ok(Event::UnexpectedChild) => Err(FetchError::UnexpectedChild),
         Ok(_) => Err(FetchError::Unavailable),
-        Err(_) if gate.is_void() => Err(FetchError::Disabled),
-        Err(_) if Instant::now() >= deadline => Err(FetchError::Timeout),
+        Err(_) if launch.run.gate().is_void() => Err(FetchError::Disabled),
+        Err(_) if launch.watch.now() >= deadline => Err(FetchError::Timeout),
         Err(_) => Ok(()),
     }
 }
@@ -260,7 +288,7 @@ fn still_wanted(
 fn converse<T>(
     running: &mut Running,
     deadline: Instant,
-    events: &Receiver<Event>,
+    events: &Receiver<Told>,
     opening: &str,
     none: Result<T, FetchError>,
     mut reply: impl FnMut(&[u8]) -> Result<Step<T>, FetchError>,
@@ -272,18 +300,37 @@ fn converse<T>(
     }
     // The answer, or the refusal, is final only when nothing wrong has come after it.
     let (mut answer, mut closed, mut ended) = (None, false, false);
+    let mut root_ended = false;
     // Runs from the end of the program itself until all it started has ended as well.
     let mut grace: Option<Instant> = None;
     loop {
-        let (until, late) = match grace {
-            Some(end) => (end.min(deadline), FetchError::UnexpectedChild),
-            None => (deadline, FetchError::Timeout),
+        let until = grace.map_or(deadline, |end| end.min(deadline));
+        let left = until.saturating_duration_since(running.watch.now());
+        // What has been told by now is looked at first, also if there is no time left. That comes to an
+        // end, as there is a limit for the output.
+        let (at, event) = match events.recv_timeout(left) {
+            Ok(told @ (_, Event::UnexpectedChild | Event::Cancelled)) => told,
+            Ok((at, _)) if at >= deadline => continue,
+            Ok(told) => told,
+            Err(RecvTimeoutError::Disconnected) => return Err(FetchError::UnexpectedChild),
+            Err(RecvTimeoutError::Timeout) if running.watch.now() < until => continue,
+            // Windows does not promise to deliver every notification.
+            Err(_) if running.active() == Some(0) && running.watch.now() < deadline => {
+                (until, Event::NoneLeft)
+            }
+            Err(_) => {
+                return Err(match answer {
+                    Some(Err(error)) => error,
+                    // Only what may run is left, or else that is known before the end.
+                    _ if root_ended && !ended => {
+                        running.ending.is_all_there_is();
+                        FetchError::Unavailable
+                    }
+                    _ => FetchError::Timeout,
+                });
+            }
         };
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(late);
-        }
-        match events.recv_timeout(left).map_err(|_| late)? {
+        match event {
             Event::Line(line) => match reply(&line)? {
                 Step::Wait => {}
                 Step::Send(text) => running.send(text)?,
@@ -298,25 +345,23 @@ fn converse<T>(
             }
             Event::OutputClosed { .. } => closed = true,
             Event::UnexpectedChild => return Err(FetchError::UnexpectedChild),
-            Event::RootEnded(at) if running.kind == CliKind::Antigravity && !ended => {
-                if !running.root_succeeded() {
+            Event::RootEnded => {
+                root_ended = true;
+                #[cfg(test)]
+                running.hook.at(super::process::tests::Moment::RootEnded);
+                if running.kind == CliKind::Antigravity && !ended && !running.root_succeeded() {
                     return Err(FetchError::Unavailable);
                 }
-                grace = Some(at + GRACE);
-            }
-            // Whether it failed is judged after all it has said, which can be the better reason.
-            Event::RootEnded(at) if running.kind == CliKind::Claude && !ended => {
-                grace = Some(at + GRACE);
-            }
-            Event::RootEnded(_) => {}
-            Event::AllEnded(seen) => {
-                // Windows does not promise to deliver every notification, so compare the count.
-                if running
-                    .accounting()
-                    .is_none_or(|a| a.TotalProcesses != seen)
-                {
-                    return Err(FetchError::UnexpectedChild);
+                // Whether Claude failed is judged after all it has said, which can be the better reason.
+                if running.kind != CliKind::Codex && !ended {
+                    grace = Some(at + GRACE);
                 }
+            }
+            // Windows does not promise to deliver every notification, so compare the count.
+            Event::AllEnded(seen) if running.total() != Some(seen) => {
+                return Err(FetchError::UnexpectedChild);
+            }
+            Event::AllEnded(_) | Event::NoneLeft => {
                 if running.kind == CliKind::Antigravity && !running.root_succeeded() {
                     return Err(FetchError::Unavailable);
                 }
@@ -325,10 +370,13 @@ fn converse<T>(
             Event::Cancelled => return Err(FetchError::Disabled),
         }
         if ended && closed {
-            if running.kind == CliKind::Claude && !running.root_succeeded() {
-                return Err(FetchError::Unavailable);
-            }
-            return answer.unwrap_or(none);
+            return match answer {
+                // Known already, and a better reason than that the program says it has failed.
+                Some(Err(error)) => Err(error),
+                _ if !running.root_succeeded() => Err(FetchError::Unavailable),
+                Some(answer) => answer,
+                None => none,
+            };
         }
         // Nothing is waited for if there is no answer to keep.
         if let (Some(_), Some(Err(error))) = (grace, &answer) {
@@ -346,9 +394,12 @@ struct Running {
     input: Option<std::io::PipeWriter>,
     /// How many processes the watcher has judged.
     seen: Arc<AtomicU32>,
-    watcher: Option<JoinHandle<()>>,
+    /// Ends with true only if it was told to, so with everything seen until then.
+    watcher: Option<JoinHandle<bool>>,
     /// Nothing of it is left.
     is_over: bool,
+    ending: Ending,
+    watch: Watch,
     #[cfg(test)]
     hook: super::process::tests::Hook,
 }
@@ -366,7 +417,7 @@ impl Running {
     fn make(
         launch: &Launch,
         deadline: Instant,
-        events: &Receiver<Event>,
+        events: &Receiver<Told>,
     ) -> Result<(Self, Suspended), FetchError> {
         let failed = |_| FetchError::Unavailable;
         let port = Arc::new(owned(unsafe {
@@ -377,7 +428,7 @@ impl Running {
         let (output, child_out) = std::io::pipe().map_err(failed)?;
         let (errors, child_err) = std::io::pipe().map_err(failed)?;
         let pipes = [raw(&child_in), raw(&child_out), raw(&child_err)];
-        still_wanted(launch.gate, deadline, events)?;
+        still_wanted(launch, deadline, events)?;
         #[cfg(test)]
         launch.hook.at(super::process::tests::Moment::Making);
         // This can take seconds, for example if every new program is examined first.
@@ -392,6 +443,8 @@ impl Running {
             seen: Arc::default(),
             watcher: None,
             is_over: false,
+            ending: launch.run.ending(),
+            watch: launch.watch.clone(),
             #[cfg(test)]
             hook: launch.hook.clone(),
         };
@@ -410,8 +463,8 @@ impl Running {
         launch: &Launch,
         suspended: Suspended,
         deadline: Instant,
-        sender: &Sender<Event>,
-        events: &Receiver<Event>,
+        sender: &Events,
+        events: &Receiver<Told>,
     ) -> Result<(), FetchError> {
         let failed = |_| FetchError::Unavailable;
         let Suspended {
@@ -422,14 +475,12 @@ impl Running {
         } = suspended;
         #[cfg(test)]
         let job = self.job.clone();
-        let spawn = |body: Box<dyn FnOnce() + Send>| {
-            std::thread::Builder::new().spawn(body).map_err(failed)
-        };
+        let thread = std::thread::Builder::new;
         #[cfg(test)]
         let at = |moment| launch.hook.inside(moment, raw(&*job), sender);
         #[cfg(test)]
         at(super::process::tests::Moment::Suspended);
-        still_wanted(launch.gate, deadline, events)?;
+        still_wanted(launch, deadline, events)?;
         let root = instance_of(&self.process, pid).ok_or(FetchError::Unavailable)?;
         let mut watcher = Watcher {
             port: self.port.clone(),
@@ -445,20 +496,24 @@ impl Running {
         };
         #[cfg(test)]
         let hook = launch.hook.clone();
-        self.watcher = Some(spawn(Box::new(move || {
+        let watching = thread().spawn(move || {
             #[cfg(test)]
             hook.inside(
                 super::process::tests::Moment::Watching,
                 raw(&*watcher.job),
                 &watcher.events,
             );
-            watcher.watch();
-        }))?);
+            let all_seen = watcher.watch();
+            #[cfg(test)]
+            hook.at(super::process::tests::Moment::Watched);
+            all_seen
+        });
+        self.watcher = Some(watching.map_err(failed)?);
         // The two readers end by themselves once no process holds the other end of the pipe.
         let (kind, tx) = (launch.kind, sender.clone());
         #[cfg(test)]
         let hook = launch.hook.clone();
-        spawn(Box::new(move || {
+        let reading = thread().spawn(move || {
             #[cfg(test)]
             hook.at(super::process::tests::Moment::Reading);
             match kind {
@@ -466,26 +521,31 @@ impl Running {
                 CliKind::Codex => read_lines(output, &tx, false),
                 CliKind::Antigravity => read_all(output, &tx),
             }
-        }))?;
-        spawn(Box::new(move || discard(errors)))?;
-        self.wait_for_watcher(launch.gate, deadline)?;
+        });
+        reading.map_err(failed)?;
+        thread().spawn(move || discard(errors)).map_err(failed)?;
+        self.wait_for_watcher(launch.run.gate(), deadline)?;
         // That may have taken seconds. So all of this is looked at now and not before.
         self.verify(launch.exe, launch.dir)?;
         #[cfg(test)]
         at(super::process::tests::Moment::Ready);
-        still_wanted(launch.gate, deadline, events)?;
+        still_wanted(launch, deadline, events)?;
         #[cfg(test)]
         at(super::process::tests::Moment::Wanted);
-        launch.gate.begin(|| {
+        launch.run.gate().begin(|| {
             #[cfg(test)]
             at(super::process::tests::Moment::Resuming);
             #[cfg(test)]
             if launch.hook.stuck {
                 return Err(FetchError::Unavailable);
             }
+            if launch.watch.now() >= deadline {
+                return Err(FetchError::Timeout);
+            }
             let resumed = unsafe { ResumeThread(raw(&main_thread)) } != u32::MAX;
             resumed.then_some(()).ok_or(FetchError::Unavailable)
         })?;
+        launch.run.note(Track::runs);
         #[cfg(test)]
         launch.hook.at(super::process::tests::Moment::Resumed);
         Ok(())
@@ -498,7 +558,7 @@ impl Running {
         let give_up = Instant::now() + CLEANUP;
         while self.seen.load(Ordering::SeqCst) == 0 {
             // What is not wanted any more is told apart afterwards.
-            if gate.is_void() || Instant::now() >= deadline {
+            if gate.is_void() || self.watch.now() >= deadline {
                 break;
             }
             if Instant::now() >= give_up {
@@ -533,55 +593,93 @@ impl Running {
         sent.map_err(|_| FetchError::Unavailable)
     }
 
-    /// Ends everything. True if the watcher has judged every process there ever was. A process
-    /// can only be judged while it lives, so the watcher catches up before any of them is ended.
-    /// What has never run needs no judge if there was nothing beside it.
-    fn finish(mut self, has_run: bool) -> bool {
-        if !has_run {
-            self.end();
-            return self.accounting().is_some_and(|a| a.TotalProcesses == 1);
-        }
-        self.input = None;
-        // From now on nothing new can start.
-        limit_job(&self.job, Some(1));
+    /// Ends everything. True if the watcher has judged every process there ever was and nothing was
+    /// wrong. Otherwise `run` is told as soon as that is known. A process can only be judged while it
+    /// lives, so the watcher catches up before any of them is ended. What has never run needs no
+    /// judge if there was nothing beside it.
+    fn finish(mut self, run: &Run, events: &Receiver<Told>) -> bool {
+        self.ending.begins();
+        let mut all_fine = true;
+        let mut look = |is_fine: bool| {
+            let mut told = events.try_iter();
+            if !is_fine || told.any(|(_, event)| matches!(event, Event::UnexpectedChild)) {
+                all_fine = false;
+                run.warn();
+            }
+        };
+        let has_run = run.gate().has_begun();
         let all_seen = |running: &Self| {
             let seen = running.seen.load(Ordering::SeqCst);
-            running
-                .accounting()
-                .is_some_and(|a| a.TotalProcesses == seen)
+            running.total() == Some(if has_run { seen } else { 1 })
         };
-        let give_up = Instant::now() + CLEANUP;
-        while !all_seen(&self) && Instant::now() < give_up {
-            std::thread::sleep(Duration::from_millis(1));
+        if has_run {
+            self.input = None;
+            // From now on nothing new can start.
+            limit_job(&self.job, Some(1));
+            let give_up = Instant::now() + CLEANUP;
+            while !all_seen(&self) && Instant::now() < give_up {
+                look(true);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            look(all_seen(&self));
         }
-        let caught_up = all_seen(&self);
-        self.end();
-        caught_up && all_seen(&self)
+        let watched = self.end(|| look(true));
+        look(watched && all_seen(&self));
+        all_fine
     }
 
     /// Returns only when nothing is left, however long that takes: the next one must not begin
-    /// before. Nobody but this service waits for it.
-    fn end(&mut self) {
+    /// before. Nobody but this service waits for it. True if the watcher did not end before it was
+    /// told to. Meanwhile, `look` is called again and again.
+    fn end(&mut self, mut look: impl FnMut()) -> bool {
         if std::mem::replace(&mut self.is_over, true) {
-            return;
+            return true;
         }
+        self.ending.begins();
         self.input = None;
+        let since = Instant::now();
+        let mut rest = || {
+            look();
+            // Something that takes so long can take for ever.
+            let is_long = since.elapsed() >= CLEANUP;
+            std::thread::sleep(Duration::from_millis(if is_long { 250 } else { 5 }));
+        };
         #[cfg(test)]
         self.hook.at(super::process::tests::Moment::Ending);
         loop {
             unsafe { TerminateJobObject(raw(&*self.job), 1) };
-            if self.accounting().is_some_and(|a| a.ActiveProcesses == 0) {
+            if self.active() == Some(0) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            rest();
         }
         #[cfg(test)]
         self.hook.at(super::process::tests::Moment::Reaped);
-        if let Some(watcher) = self.watcher.take() {
-            if unsafe { PostQueuedCompletionStatus(raw(&*self.port), 0, QUIT, null()) } != 0 {
-                let _ = watcher.join();
-            }
+        let Some(watcher) = self.watcher.take() else {
+            return true;
+        };
+        let quit = || unsafe { PostQueuedCompletionStatus(raw(&*self.port), 0, QUIT, null()) } != 0;
+        let mut is_told = false;
+        while !watcher.is_finished() {
+            is_told = is_told || quit();
+            rest();
         }
+        watcher.join().unwrap_or(false)
+    }
+
+    /// How many processes there ever were. None if Windows does not say.
+    fn total(&self) -> Option<u32> {
+        self.accounting().map(|a| a.TotalProcesses)
+    }
+
+    /// How many there are now.
+    fn active(&self) -> Option<u32> {
+        let active = self.accounting().map(|a| a.ActiveProcesses);
+        #[cfg(test)]
+        if let Some(pretend) = &self.hook.active {
+            return pretend(active);
+        }
+        active
     }
 
     fn accounting(&self) -> Option<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
@@ -601,7 +699,7 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.end();
+        self.end(|| ());
     }
 }
 
@@ -760,14 +858,15 @@ struct Watcher {
     /// gives the id to no other process and can still tell when it ended.
     held: Vec<(u32, u64, OwnedHandle)>,
     seen: Arc<AtomicU32>,
-    events: Sender<Event>,
+    events: Events,
     #[cfg(test)]
     deaf: bool,
 }
 
 impl Watcher {
-    /// Reports every process that is not allowed. Losing sight of the job counts as one.
-    fn watch(&mut self) {
+    /// Reports every process that is not allowed. Losing sight of the job counts as one. True if it
+    /// was told to stop.
+    fn watch(&mut self) -> bool {
         // A child may live only for a moment, and it can only be identified while it does.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
         loop {
@@ -779,7 +878,7 @@ impl Watcher {
             let pid = value as usize as u32;
             let event = match (key, message) {
                 _ if ok == 0 => Event::UnexpectedChild,
-                (QUIT, _) => return,
+                (QUIT, _) => return true,
                 (_, MSG_NEW_PROCESS) => {
                     #[cfg(test)]
                     if self.deaf && pid != self.root {
@@ -787,20 +886,20 @@ impl Watcher {
                     }
                     let fine = pid == self.root || self.admit(pid);
                     if !fine && self.events.send(Event::UnexpectedChild).is_err() {
-                        return;
+                        return false;
                     }
                     // Counted last, so that whoever sees the count also finds the event.
                     self.seen.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
                 (_, MSG_EXIT_PROCESS | MSG_ABNORMAL_EXIT_PROCESS) if pid == self.root => {
-                    Event::RootEnded(Instant::now())
+                    Event::RootEnded
                 }
                 (_, MSG_ACTIVE_PROCESS_ZERO) => Event::AllEnded(self.seen.load(Ordering::SeqCst)),
                 _ => continue,
             };
             if self.events.send(event).is_err() || ok == 0 {
-                return;
+                return false;
             }
         }
     }
@@ -890,7 +989,7 @@ fn parent_of(process: &OwnedHandle) -> Option<u32> {
 }
 
 /// Passes the whole output on as one piece.
-fn read_all(output: PipeReader, events: &Sender<Event>) {
+fn read_all(output: PipeReader, events: &Events) {
     let mut all = Vec::new();
     let read = output.take(MAX_OUTPUT as u64 + 1).read_to_end(&mut all);
     let event = if all.len() > MAX_OUTPUT || read.is_err() {
@@ -903,7 +1002,7 @@ fn read_all(output: PipeReader, events: &Sender<Event>) {
 }
 
 /// `whole` if a last line without its end is to be judged like any other.
-fn read_lines(mut output: PipeReader, events: &Sender<Event>, whole: bool) {
+fn read_lines(mut output: PipeReader, events: &Events, whole: bool) {
     let (mut chunk, mut line, mut total) = ([0u8; 8192], Vec::new(), 0);
     loop {
         let read = match output.read(&mut chunk) {
@@ -936,4 +1035,344 @@ fn read_lines(mut output: PipeReader, events: &Sender<Event>, whole: bool) {
 fn discard(mut errors: PipeReader) {
     let mut chunk = [0u8; 8192];
     while matches!(errors.read(&mut chunk), Ok(1..)) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::process::tests::{Hook, Pc};
+    use super::super::timing::{Gate, Runs};
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+
+    /// What is told by this name. There were `total` processes, as Windows may add one for a console.
+    fn event(name: &str, total: u32) -> Event {
+        match name {
+            "good" | "limit" | "more" => Event::Line(name.into()),
+            "closed" => Event::OutputClosed { cut: false },
+            "cut" => Event::OutputClosed { cut: true },
+            "root" => Event::RootEnded,
+            "all" => Event::AllEnded(total),
+            "too many" => Event::AllEnded(total + 1),
+            "odd" => Event::UnexpectedChild,
+            "cancelled" => Event::Cancelled,
+            other => panic!("{other}"),
+        }
+    }
+
+    /// A program that has ended with this. What the run hears of it, and when, is made up.
+    struct Heard {
+        running: Running,
+        events: Events,
+        told: Receiver<Told>,
+        begun: Instant,
+        set: Arc<Mutex<Instant>>,
+        total: u32,
+        /// How often it was asked how many processes are left.
+        looks: Arc<AtomicUsize>,
+    }
+
+    impl Heard {
+        /// `active` is how many processes Windows says are left, if it says so.
+        fn new(kind: CliKind, name: &str, exit: i32, active: Option<u32>) -> Self {
+            let pc = Pc::answering(name, kind);
+            let script = pc.exe(kind).with_file_name("script");
+            fs::write(script, format!("exit {exit}\n")).unwrap();
+            let begun = Instant::now();
+            let set = Arc::new(Mutex::new(begun));
+            let watch = Watch {
+                set: Some(set.clone()),
+            };
+            let (events, told) = Events::new(watch.clone());
+            let looks = Arc::<AtomicUsize>::default();
+            let counts = looks.clone();
+            let hook = Hook::counting(move |_| {
+                counts.fetch_add(1, Ordering::SeqCst);
+                active
+            });
+            let run = Runs::default().begin(Arc::new(|| 0), Gate::new(), None);
+            let (running, suspended) = pc.launch(kind, &run, &watch, hook, |launch| {
+                Running::make(launch, begun + Duration::from_secs(30), &told).unwrap()
+            });
+            assert_ne!(
+                unsafe { ResumeThread(raw(&suspended.main_thread)) },
+                u32::MAX
+            );
+            let until = Instant::now() + Duration::from_secs(20);
+            while running.accounting().unwrap().ActiveProcesses > 0 {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(running.root_succeeded(), exit == 0);
+            Self {
+                total: running.total().unwrap(),
+                running,
+                events,
+                told,
+                begun,
+                set,
+                looks,
+            }
+        }
+
+        fn at(&self, ms: i64) {
+            *self.set.lock().unwrap() = self.begun + Duration::from_millis(ms as u64);
+        }
+
+        fn tell(&self, told: &[(i64, &str)]) {
+            for (ms, name) in told {
+                self.at(*ms);
+                self.events.send(event(name, self.total)).unwrap();
+            }
+        }
+
+        fn judge(&mut self) -> Result<&'static str, FetchError> {
+            let deadline = self.begun + Duration::from_secs(30);
+            // Claude has said everything only at the end, the others with the answer itself.
+            let claude = self.running.kind == CliKind::Claude;
+            let none = match claude {
+                true => Ok("good"),
+                false => Err(FetchError::Unavailable),
+            };
+            let reply = |line: &[u8]| match line {
+                b"good" if claude => Ok(Step::Wait),
+                b"good" => Ok(Step::Done(Ok("good"))),
+                b"limit" => Ok(Step::Done(Err(FetchError::Limited { retry_at_ms: None }))),
+                _ => Ok(Step::Wait),
+            };
+            converse(&mut self.running, deadline, &self.told, "", none, reply)
+        }
+    }
+
+    /// Ends for real once it is dropped, whatever the test has said about it.
+    impl Drop for Heard {
+        fn drop(&mut self) {
+            self.running.hook = Hook::default();
+        }
+    }
+
+    const GONE: Result<&str, FetchError> = Err(FetchError::Unavailable);
+    const LATE: Result<&str, FetchError> = Err(FetchError::Timeout);
+    const ODD: Result<&str, FetchError> = Err(FetchError::UnexpectedChild);
+
+    /// Everything has been told by then, and only then the run looks at it: what was in time counts,
+    /// however late that is.
+    #[test]
+    fn what_has_been_told_in_time_counts_however_late_it_is_looked_at() {
+        use CliKind::{Antigravity, Claude, Codex};
+        let two = &[Claude, Antigravity][..];
+        let all = &CliKind::ALL[..];
+        let limited = Err(FetchError::Limited { retry_at_ms: None });
+        let said =
+            |rest: &[(i64, &'static str)]| [&[(900, "good"), (950, "closed")], rest].concat();
+        let natural = said(&[(1000, "root"), (1100, "all")]);
+        let mut cases = Vec::new();
+        let mut case = |kinds: &[CliKind], told: &[(i64, &'static str)], at, active, expected| {
+            cases
+                .extend((kinds.iter()).map(|&kind| (kind, told.to_vec(), at, active, 0, expected)));
+        };
+        for at in [1100, 1499, 1500, 1501, 1600, 29_999, 30_000, 31_000, 90_000] {
+            // Whatever Windows says about how many are left.
+            for active in [None, Some(0), Some(1)] {
+                case(all, &natural, at, active, Ok("good"));
+            }
+        }
+        // It has ended just when, or after, the half second was over.
+        for end in [1499, 1500, 1501, 29_999] {
+            for at in [end, end + 1, 31_000] {
+                let told = said(&[(1000, "root"), (end, "all")]);
+                case(all, &told, at, Some(1), Ok("good"));
+            }
+        }
+        // The end of the output comes last.
+        for closed in [1300, 1500, 5000, 29_999] {
+            for at in [closed, closed + 1000, 31_000] {
+                let told = [
+                    (900, "good"),
+                    (1000, "root"),
+                    (1100, "all"),
+                    (closed, "closed"),
+                ];
+                case(all, &told, at, Some(0), Ok("good"));
+            }
+        }
+        // Something is still there when the half second is over, or nobody can say that it is not.
+        for at in [1500, 1501, 1600, 29_999] {
+            for active in [Some(1), None] {
+                case(two, &said(&[(1000, "root")]), at, active, GONE);
+            }
+            // Nothing is left, only nobody has said so.
+            case(two, &said(&[(1000, "root")]), at, Some(0), Ok("good"));
+        }
+        // It is known for the first time when all of the time is over, which says nothing about then.
+        for at in [30_000, 30_001, 60_000] {
+            for active in [Some(0), Some(1), None] {
+                case(all, &said(&[(1000, "root")]), at, active, GONE);
+                // Codex may take all the time it has.
+                let told = said(&[(1000, "root"), (30_000, "all")]);
+                case(all, &told, at, active, GONE);
+                case(all, &said(&[]), at, active, LATE);
+                case(
+                    all,
+                    &[(900, "good"), (1000, "root"), (1100, "all")],
+                    at,
+                    active,
+                    LATE,
+                );
+                let told = [
+                    (900, "good"),
+                    (1000, "root"),
+                    (1100, "all"),
+                    (30_000, "closed"),
+                ];
+                case(all, &told, at, active, LATE);
+                let told = said(&[(30_000, "root"), (30_000, "all")]);
+                case(all, &told, at, active, LATE);
+                let told = [(30_000, "good"), (30_000, "closed")];
+                case(all, &told, at, active, LATE);
+                case(all, &[], at, active, LATE);
+                // What was refused stays refused.
+                case(
+                    &[Codex, Antigravity],
+                    &[(900, "limit")],
+                    at,
+                    active,
+                    limited,
+                );
+            }
+        }
+        // Nobody waits for the rest if there is no answer to keep.
+        let told = [(900, "limit"), (950, "closed"), (1000, "root")];
+        case(&[Antigravity], &told, 1100, Some(1), limited);
+        // Anything unexpected comes first, also if that is told when the time is over.
+        for odd in [1050, 1499, 1501, 29_999, 30_000, 30_500] {
+            let told = said(&[(1000, "root"), (odd, "odd")]);
+            case(all, &told, 31_000, Some(1), ODD);
+            let told = said(&[(1000, "root"), (odd, "cancelled")]);
+            case(all, &told, 31_000, Some(1), Err(FetchError::Disabled));
+        }
+        let told = said(&[(1000, "root"), (1100, "too many")]);
+        case(all, &told, 1600, Some(0), ODD);
+        // An output that was cut, or a program that says it has failed, is no answer.
+        let told = [(900, "good"), (950, "cut"), (1000, "root"), (1100, "all")];
+        case(
+            &[Codex, Antigravity],
+            &told,
+            1600,
+            Some(0),
+            Err(FetchError::InvalidData),
+        );
+        for told in [&natural, &said(&[(1000, "root")])] {
+            for &kind in two {
+                cases.push((kind, told.clone(), 1600, Some(0), 3, GONE));
+            }
+        }
+        for at in [1600, 29_999, 31_000] {
+            cases.push((Codex, natural.clone(), at, Some(0), 3, GONE));
+            // The reason that is known already is the better one.
+            let told = [
+                (900, "limit"),
+                (950, "closed"),
+                (1000, "root"),
+                (1100, "all"),
+            ];
+            cases.push((Codex, told.to_vec(), at, Some(0), 3, limited));
+            let told = [(900, "good"), (950, "cut"), (1000, "root"), (1100, "all")];
+            let cut = Err(FetchError::InvalidData);
+            cases.push((Codex, told.to_vec(), at, Some(0), 3, cut));
+            let told = [
+                (900, "good"),
+                (1000, "root"),
+                (1050, "odd"),
+                (1100, "all"),
+                (1200, "closed"),
+            ];
+            cases.push((Codex, told.to_vec(), at, Some(0), 3, ODD));
+        }
+
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for thread in 0..6 {
+                let (next, cases) = (&next, &cases);
+                scope.spawn(move || loop {
+                    let n = next.fetch_add(1, Ordering::SeqCst);
+                    let Some((kind, told, at, active, exit, expected)) = cases.get(n) else {
+                        break;
+                    };
+                    let mut heard = Heard::new(*kind, &format!("heard-{thread}"), *exit, *active);
+                    heard.tell(told);
+                    heard.at(*at);
+                    let result = heard.judge();
+                    let case = format!("{kind:?} {told:?} at {at}, {active:?} left, exit {exit}");
+                    assert_eq!(result, *expected, "{case}");
+                });
+            }
+        });
+    }
+
+    /// Before the half second is over, or for Codex before all of its time is, it goes on.
+    #[test]
+    fn it_waits_as_long_as_there_is_time() {
+        let before = [(900, "good"), (1000, "root")];
+        for (kind, at, then, expected) in [
+            (CliKind::Antigravity, 1499, 1499, Ok("good")),
+            (CliKind::Claude, 1499, 1499, Ok("good")),
+            (CliKind::Codex, 1499, 1499, Ok("good")),
+            (CliKind::Codex, 1600, 29_999, Ok("good")),
+            (CliKind::Codex, 29_999, 30_000, GONE),
+        ] {
+            let mut heard = Heard::new(kind, &format!("waits-{}-{at}", kind.key()), 0, Some(1));
+            heard.tell(&before);
+            heard.at(at);
+            let (set, begun, events) = (heard.set.clone(), heard.begun, heard.events.clone());
+            let total = heard.total;
+            std::thread::scope(|scope| {
+                let judges = scope.spawn(|| heard.judge());
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(!judges.is_finished(), "{kind:?} {at}");
+                *set.lock().unwrap() = begun + Duration::from_millis(then);
+                for name in ["closed", "all"] {
+                    events.send(event(name, total)).unwrap();
+                }
+                // Those that come too late do not wake it up for good.
+                assert_eq!(judges.join().unwrap(), expected, "{kind:?} {at}");
+            });
+        }
+        // Once nothing is left, the half second has no meaning, and the output has all the time.
+        for (closed, expected) in [(29_999, Ok("good")), (30_000, LATE)] {
+            for kind in [CliKind::Antigravity, CliKind::Claude] {
+                let name = format!("output-{}-{closed}", kind.key());
+                let mut heard = Heard::new(kind, &name, 0, Some(0));
+                heard.tell(&before);
+                heard.at(1500);
+                let (set, begun, events) = (heard.set.clone(), heard.begun, heard.events.clone());
+                let looks = heard.looks.clone();
+                std::thread::scope(|scope| {
+                    let judges = scope.spawn(|| heard.judge());
+                    while looks.load(Ordering::SeqCst) == 0 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    assert!(!judges.is_finished(), "{kind:?} {closed}");
+                    *set.lock().unwrap() = begun + Duration::from_millis(closed);
+                    events.send(event("closed", 0)).unwrap();
+                    assert_eq!(judges.join().unwrap(), expected, "{kind:?} {closed}");
+                });
+            }
+        }
+    }
+
+    /// That nobody can tell anything any more is not the end of the program.
+    #[test]
+    fn nobody_left_to_tell_is_no_good_end() {
+        for kind in CliKind::ALL {
+            let mut heard = Heard::new(kind, &format!("nobody-{}", kind.key()), 0, Some(0));
+            heard.tell(&[(900, "good"), (950, "closed"), (1000, "root")]);
+            let nobody = Events::new(Watch::default()).0;
+            drop(std::mem::replace(&mut heard.events, nobody));
+            heard.at(1100);
+            let result = heard.judge();
+            assert_eq!(result, ODD, "{kind:?}");
+        }
+    }
 }

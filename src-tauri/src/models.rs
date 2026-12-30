@@ -263,6 +263,9 @@ pub fn error_text(code: &str) -> &'static str {
         "noData" => "지원하는 한도 정보가 없습니다",
         "invalidData" => "받은 정보를 해석할 수 없습니다",
         "timeout" => "응답이 늦어 중단했습니다",
+        "cleanupDelayed" => {
+            "이전 사용량 조회가 끝나지 않았습니다. 이전 조회가 끝난 것을 확인하고 다시 조회해주세요."
+        }
         "limited" => "조회 제한 중입니다. 잠시 후 다시 시도하세요",
         _ => "잠시 후 다시 시도하세요",
     }
@@ -319,6 +322,8 @@ pub enum SyncPhase {
     Failed,
     /// Its environment kept it from running, and does not any longer. Nothing was asked since.
     Cleared,
+    /// The last run takes too long to end. Nothing else runs until it is gone.
+    CleanupDelayed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -597,8 +602,11 @@ mod tests {
         assert_eq!((codes.len(), Disabled.code()), (all.len(), None));
         let texts: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/fixtures/messages.json")).unwrap();
-        assert_eq!(texts["errors"].as_object().unwrap().len(), codes.len());
-        for code in codes {
+        // What takes too long to end is no failure by itself, but is told like one.
+        let told = codes.into_iter().chain(["cleanupDelayed"]);
+        let told: Vec<_> = told.collect();
+        assert_eq!(texts["errors"].as_object().unwrap().len(), told.len());
+        for code in told {
             assert_eq!(texts["errors"][code], error_text(code));
         }
     }

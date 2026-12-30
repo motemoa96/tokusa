@@ -618,7 +618,7 @@ impl LimitsFile {
 }
 
 /// Opens the file itself, never what a link leads to.
-fn open_own(path: &Path) -> Result<File, FileError> {
+pub fn open_own(path: &Path) -> Result<File, FileError> {
     let file = OpenOptions::new()
         .read(true)
         // Without the second flag a folder of this name would look like a denied access.
@@ -639,7 +639,7 @@ fn open_own(path: &Path) -> Result<File, FileError> {
     }
 }
 
-fn remove_own(path: &Path) -> Result<(), FileError> {
+pub fn remove_own(path: &Path) -> Result<(), FileError> {
     match open_own(path) {
         Ok(_) => fs::remove_file(path).map_err(|_| FileError::Failed),
         Err(FileError::Missing) => Ok(()),
